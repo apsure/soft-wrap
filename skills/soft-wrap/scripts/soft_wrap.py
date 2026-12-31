@@ -582,7 +582,7 @@ def string_mask(
         else:
             for heredoc in HEREDOC.finditer(body):
                 start = end or index
-                end = next((at + 1 for at in range(start, len(lines)) if lines[at].body.strip().rstrip(";,)") == heredoc["name"]), end)
+                end = next((at + 1 for at in range(start, len(lines)) if re.match(rf"\s*{re.escape(heredoc['name'])}\s*(?:$|[;,)\]])", lines[at].body)), end)
             quotes = ['"""', "'''"] + (["`"] if families and "//" in families else [])
             for quote in quotes:
                 if end is None and body.count(quote) % 2:
@@ -630,7 +630,13 @@ def comment_paragraphs(block: Sequence[CommentLine]) -> list[list[CommentLine]]:
     widths = [len(line.gap.expandtabs(4)) for line in block]
     normal = min((width for line, width in zip(block, widths) if line.text), default=0)
     parents: list[tuple[int, str]] = []  # the less indented lines above, which say what an indented line is
-    for line, width in zip(block, widths):
+    flat_example = False  # JavaScript puts the code at the same indent as its @example, and it runs to the next tag
+    for index, (line, width) in enumerate(zip(block, widths)):
+        if line.text.startswith("@example"):
+            following = next((at for at in range(index + 1, len(block)) if block[at].text), None)
+            flat_example = following is not None and widths[following] <= width
+        elif re.match(r"@\w", line.text):
+            flat_example = False
         if line.text:
             parents = [parent for parent in parents if parent[0] < width]
         example = line.text and width > normal and (
@@ -642,7 +648,7 @@ def comment_paragraphs(block: Sequence[CommentLine]) -> list[list[CommentLine]]:
         fence = line.text.startswith(("```", "~~~"))
         if fence:
             in_fence = not in_fence
-        if fence or in_fence or example or not line.text:
+        if fence or in_fence or example or flat_example or not line.text:
             paragraphs.append([])
         else:
             paragraphs[-1].append(line)

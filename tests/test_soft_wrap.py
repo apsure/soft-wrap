@@ -495,7 +495,7 @@ class CommentTest(unittest.TestCase):
 
     def test_leaves_every_kind_of_heredoc_alone(self):
         wrapped = "# This text is part of\n# the file and must stay.\n"
-        for start, end, name in (("<< EOF", "EOF", "a.sh"), ("<< 'EOF'", "EOF", "a.sh"), ("<<\\EOF", "EOF", "a.sh"), ("<<'END-OF-FILE'", "END-OF-FILE", "a.sh"), ("<<<EOT", "EOT;", "a.php")):
+        for start, end, name in (("<< EOF", "EOF", "a.sh"), ("<< 'EOF'", "EOF", "a.sh"), ("<<\\EOF", "EOF", "a.sh"), ("<<'END-OF-FILE'", "END-OF-FILE", "a.sh"), ("<<<EOT", "EOT;", "a.php"), ("<<<EOT", "EOT, $id);", "a.php")):
             with self.subTest(start):
                 self.assertEqual(f"cat {start}\n{wrapped}{end}\n", self.fix(f"cat {start}\n{wrapped}{end}\n", name))
         self.assertEqual("list << item\n# The text goes on here.\nitem\n", self.fix("list << item\n# The text goes\n# on here.\nitem\n"))
@@ -504,6 +504,7 @@ class CommentTest(unittest.TestCase):
         for source, name in (
             ("# @example\n#   # Skip the record when it is draft\n#   next if record.draft?\n", "a.rb"),
             ("# @example\n#   user.reload\n#   return if foo && foo.empty?\n", "a.rb"),
+            ("/**\n * @example\n * // Convert 8 quarters to years\n * const result = quartersToYears(8)\n *\n * // wait for the thing\n * await foo.done\n */\n", "a.js"),
             ("# Skips the drafts.\n#\n#     take the first one\n#     and the next one\n", "a.rb"),
             ("/// # Panics\n/// panics if the file is empty\n", "a.rs"),
             ("-- drop table users;\n-- drop table posts;\n", "a.sql"),
@@ -516,6 +517,16 @@ class CommentTest(unittest.TestCase):
         self.assertEqual(
             "# It takes these steps:\n#   1. the row is locked so that no other job can take it\n#   2. it runs\n",
             self.fix("# It takes these steps:\n#   1. the row is locked so that\n#      no other job\n#      can take it\n#   2. it runs\n"),
+        )
+
+    def test_joins_what_follows_a_code_example(self):
+        self.assertEqual(
+            "/**\n * @example\n * foo()\n * @returns the total and nothing\n *\n * It finds the total and returns it.\n */\n",
+            self.fix("/**\n * @example\n * foo()\n * @returns the total and nothing\n *\n * It finds the total\n * and returns it.\n */\n", "a.js"),
+        )
+        self.assertEqual(
+            "# @example\n#   foo\n#\n# This text comes after the example.\n",
+            self.fix("# @example\n#   foo\n#\n# This text comes after\n# the example.\n"),
         )
 
     def test_leaves_a_license_identifier_alone(self):
