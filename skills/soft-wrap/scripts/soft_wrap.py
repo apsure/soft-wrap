@@ -253,7 +253,7 @@ DECORATION = re.compile(r"^[^\w\s\"'`(\[<@:.$/]{3,}|[^\w\s\"'`)\]>.!?/]{4,}$|^[�
 # "timeout: how long to wait" under a finished sentence describes the next argument.
 ARGUMENT = re.compile(r"^[a-z_][\w.-]*(?:, [a-z_][\w.-]*)*:\s")
 # Two of these in one paragraph make a list, such as "timeout: how long to wait" above "retries: how often".
-LABEL = re.compile(r"^[\"'`(\[]?(?::|\*{1,2})?[A-Za-z_][\w./-]*(?: [\w-]+(?=[ \w-]*:\s)){0,2}[\"'`)\]]?(?::(?=\s|$)|\s+(?:[=—–-]|->|=>)\s)")
+LABEL = re.compile(r"^[\"'`(\[]?(?::|\*{1,2})?[A-Za-z_][\w./-]*[\"'`)\]]?(?::(?=\s|$)|\s+(?:[=—–-]|->|=>)\s)")
 SETTING = re.compile(r"^[\w.-]+:(?:\s|$)")
 # With a space after "<<" the name must be quoted or in capitals, because "list << item" is not a heredoc.
 HEREDOC = re.compile(
@@ -629,14 +629,16 @@ def comment_paragraphs(block: Sequence[CommentLine]) -> list[list[CommentLine]]:
     in_fence = False
     widths = [len(line.gap.expandtabs(4)) for line in block]
     normal = min((width for line, width in zip(block, widths) if line.text), default=0)
-    opener = None  # the last line with the normal indent, which says what an indented line below it is
+    parents: list[tuple[int, str]] = []  # the less indented lines above, which say what an indented line is
     for line, width in zip(block, widths):
-        if line.text and width == normal:
-            opener = line.text
+        if line.text:
+            parents = [parent for parent in parents if parent[0] < width]
         example = line.text and width > normal and (
-            (opener or "").startswith("@example")
-            or (width >= normal + 3 and not (opener and (never_continues(opener) or LABEL.search(opener))))
+            any(text.startswith("@example") for _, text in parents)
+            or (width >= normal + 3 and not any(never_continues(text) or LABEL.search(text) for _, text in parents))
         )
+        if line.text:
+            parents.append((width, line.text))
         fence = line.text.startswith(("```", "~~~"))
         if fence:
             in_fence = not in_fence

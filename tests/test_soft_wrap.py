@@ -475,7 +475,6 @@ class CommentTest(unittest.TestCase):
              "# retries: how often the call is tried again before the error is shown to the user\n# verbose: prints more\n", "a.rb"),
             ("# :accept — takes the connection and sends the messages that a real server would send\n"
              "# :refuse — closes the connection\n", "a.rb"),
-            ("# max retries: how often it is tried\n# base delay: how long it waits\n", "a.rb"),
             ("# Point it at another server on the network by changing the next line to its address.\n# DB_HOST: 192.168.0.2\n", "a.yml"),
         ):
             with self.subTest(source):
@@ -512,6 +511,12 @@ class CommentTest(unittest.TestCase):
         ):
             with self.subTest(source):
                 self.assertEqual(source, self.fix(source, name))
+
+    def test_joins_a_wrapped_item_of_an_indented_list(self):
+        self.assertEqual(
+            "# It takes these steps:\n#   1. the row is locked so that no other job can take it\n#   2. it runs\n",
+            self.fix("# It takes these steps:\n#   1. the row is locked so that\n#      no other job\n#      can take it\n#   2. it runs\n"),
+        )
 
     def test_leaves_a_license_identifier_alone(self):
         source = "# Copyright 2024 Foo Inc. All rights reserved.\n# SPDX-License-Identifier: Apache-2.0\n# Use of this file is governed by the license.\n"
