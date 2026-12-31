@@ -218,7 +218,7 @@ SAFE_CONTINUATION = re.compile(r"^[([{'\"`*_~]*[a-z]")
 STRICT_CONTINUATION = re.compile(r"^[([{'\"`*_~]*[A-Za-z0-9]")
 HYPHEN_SPLIT = re.compile(r"-$")
 TABULAR = re.compile(r"\S[ \t]{2,}\S")
-DEFINITION_ITEM = re.compile(r"^\S+\s+->\s")
+DEFINITION_ITEM = re.compile(r"^(?!\([^)\s]*,)\S+\s+->\s")
 GENERATED_BLOCK = re.compile(
     r"^(?:== Schema Information|Foreign Keys|Indexes|Table name:)"
 )
@@ -236,7 +236,7 @@ COMMAND_LIKE = re.compile(
 )
 # Lines that a tool reads, or that head a section, stay apart from the text around them.
 COMMENT_DIRECTIVE = re.compile(
-    r"^(?:=+\s|@example\b|MARK\b|pragma\b|region\b|endregion\b|#(?:region|endregion)\b|:[\w-]+:(?:\s|$)|%%|\+[a-z][\w-]*(?:[:\s]|$)|#{1,6}\s|<reference\b|SPDX-|noqa\b|[a-z]+[:-]ignore\b|kics-scan\b|nosemgrep\b|NOLINT|i18n-tasks-use\b|(?:deno|oxlint)-\w|"
+    r"^(?:=+\s|@example\b|MARK\b|pragma\b|region\b|endregion\b|#(?:region|endregion)\b|:[\w-]+:(?:\s|$)|%%|\+[a-z][\w-]*(?:[:\s]|$)|#{1,6}\s|<reference\b|SPDX-|name: \w+ :\w+|/// ?\w+$|noqa\b|[a-z]+[:-]ignore\b|kics-scan\b|nosemgrep\b|NOLINT|i18n-tasks-use\b|(?:deno|oxlint)-\w|"
     r"(?:renovate|cspell|steep|phpcs|dprint|sqlfluff)\b:|clang-format (?:on|off)\b|syntax=|typed:|vim:|ex:|coding[:=]|"
     r"(?:warn_indent|shareable_constant_value|erb|locals|herb|brakeman|reek|shellcheck|swiftlint|swiftformat|swift-format|eslint|"
     r"prettier|biome|stylelint|istanbul|c8|v8|jshint|jslint|global|globals|noqa|nosec|type|pylint|ruff|mypy|fmt|isort|flake8|"
@@ -291,6 +291,18 @@ CODE_STATEMENT = re.compile(
     r"[@$]?[a-z_]\w*(?:\[[^]]*])?\s*(?:\|\||&&|[+*/-])?=[^=~>]|"
     r"%[wi](?:\(|\[))"
 )
+# A call by itself, such as "config.generators.apply!", which is often a setting that is commented out.
+CALL_ALONE = re.compile(r"^[@$]?[A-Za-z_]\w*(?:::[A-Z]\w*)*(?:(?:\.[a-z_]\w*)+[!?]|(?:\.[a-z_]\w*){2,})$")
+BRACKETED = re.compile(r"^\[[^\]]+\]$")  # a term that RDoc describes on the lines below it
+# These words start code, and ordinary sentences too.
+CODE_WORD = re.compile(r"^(?:begin|else|end|ensure|private|protected|public|rescue|extend|include|require)\b")
+# No sentence, label or line of a list ends with one of these.
+UNFINISHED_END = re.compile(r"\s(?:a|an|and|as|at|because|by|for|from|if|into|of|or|than|that|the|their|to|when|which|whose|with|(?:if|with|has|have|is|are) no)$|(?:^|\s)[Ss]ee$")
+# A new sentence often starts like this, and the one above it may have no full stop.
+SENTENCE_START = re.compile(r"^[A-Z][a-z]*,? [a-z]")
+SENTENCE_INSIDE = re.compile(r"[.!?][)\"'`]*\s+[(\"'`]*[A-Z]")
+# Text that somebody wrapped is hardly ever wider than this.
+WIDEST_WRAP = 120
 COMMENT_LINE = re.compile(
     r"^(?P<indent>[ \t]*)(?P<marker>//+(?:!(?=\s|$))?|/\*+|\*+|#+(?:[':](?=\s|$))?|--+|;+|%+|!+|')(?P<gap>[ \t]*)(?P<text>.*)$"
 )
@@ -540,6 +552,26 @@ def comment_break(previous: str, current: str, wrapped: bool) -> bool | None:
     return True
 
 
+def is_code(text: str) -> bool:
+    return bool(CODE_STATEMENT.search(text)) and not (CODE_WORD.search(text) and reads_as_prose(text))
+
+
+def unfinished(text: str) -> bool:
+    """Whether a line of prose stops inside a phrase or a bracket, so that the next line has to carry it on."""
+    text = QUOTED.sub('""', without_code_spans(text))
+    return reads_as_prose(text) and (bool(UNFINISHED_END.search(text)) or text.rfind("(") > text.rfind(")"))
+
+
+def label_continues(previous: CommentLine, current: CommentLine) -> bool:
+    """Whether current is the second line of a label's description, indented under it."""
+    label = LABEL.match(previous.text)
+    if not label or not reads_as_prose(previous.text) or ends_sentence(without_code_spans(previous.text)):
+        return False
+    column = len(previous.gap.expandtabs(4)) + len(previous.text) - len(previous.text[label.end() :].lstrip())
+    indent = len(current.gap.expandtabs(4))
+    return indent == column or (indent > len(previous.gap.expandtabs(4)) + 1 and bool(SAFE_CONTINUATION.search(current.text)))
+
+
 def license_block(block: Sequence[CommentLine]) -> bool:
     if marker_family(block[0].marker) == "/*" and block[0].text.startswith("!"):
         return True
@@ -630,6 +662,8 @@ def comment_paragraphs(block: Sequence[CommentLine]) -> list[list[CommentLine]]:
     widths = [len(line.gap.expandtabs(4)) for line in block]
     normal = min((width for line, width in zip(block, widths) if line.text), default=0)
     parents: list[tuple[int, str]] = []  # the less indented lines above, which say what an indented line is
+    # "*/" reads as the marker "*" and the text "/". Joining that line onto another would leave the comment open and swallow the code below it.
+    closers = {line.index for line in block if not line.gap and line.text.startswith("/") and marker_family(line.marker) == "/*"}
     flat_example = False  # JavaScript puts the code at the same indent as its @example, and it runs to the next tag
     for index, (line, width) in enumerate(zip(block, widths)):
         if line.text.startswith("@example"):
@@ -648,7 +682,7 @@ def comment_paragraphs(block: Sequence[CommentLine]) -> list[list[CommentLine]]:
         fence = line.text.startswith(("```", "~~~"))
         if fence:
             in_fence = not in_fence
-        if fence or in_fence or example or flat_example or not line.text:
+        if fence or in_fence or example or flat_example or not line.text or line.index in closers:
             paragraphs.append([])
         else:
             paragraphs[-1].append(line)
@@ -660,7 +694,9 @@ def find_comment_violations(
     strict: bool = False,
     families: frozenset[str] | None = None,
     config_keys: bool = False,
+    joined: frozenset[int] = frozenset(),
 ) -> list[Violation]:
+    """joined holds the lines that --fix has just made, whose length says nothing about how the text was written."""
     violations: list[Violation] = []
     in_string = string_mask(lines, families, config_keys)
     if any(in_string):
@@ -677,10 +713,26 @@ def find_comment_violations(
             texts = [without_code_spans(line.text) for line in paragraph]
             if any(ALIGNED_COLUMNS.search(text) or DEFINITION_ITEM.search(text) for text in texts):
                 continue
-            has_code = any(CODE_STATEMENT.search(text) for text in texts)
+            has_code = any(is_code(text) for text in texts)
             is_list = sum(bool(LABEL.search(line.text)) for line in paragraph) > 1
-            width = min(120, max(len(lines[line.index].body) for line in paragraph))
-            for previous, current in zip(paragraph, paragraph[1:]):
+            width = min(WIDEST_WRAP, max(len(lines[line.index].body) for line in paragraph))
+            pairs = list(zip(paragraph, paragraph[1:]))
+            # Nobody wraps this wide, so a line with several sentences is a paragraph, and the lines around it are too. With one sentence to a line, they are all one paragraph.
+            one_line_each = any(
+                line.index not in joined
+                and len(lines[line.index].body) > WIDEST_WRAP
+                and ends_sentence(text)
+                and SENTENCE_INSIDE.search(text)
+                for line, text in zip(paragraph, texts)
+            )
+            has_wrap = any(
+                len(lines[previous.index].body) >= 60
+                and reads_as_prose(previous.text)
+                and not ends_sentence(without_code_spans(previous.text))
+                and SAFE_CONTINUATION.search(current.text)
+                for previous, current in pairs
+            )
+            for previous, current in pairs:
                 if not current.gap and marker_family(current.marker) == "#" and PREPROCESSOR.search(current.text):
                     continue  # C, inside a string of another language
                 if previous.text.endswith(";") and current.text.endswith(";"):
@@ -689,21 +741,54 @@ def find_comment_violations(
                     continue
                 if config_keys and SETTING.search(current.text) and not reads_as_prose(current.text):
                     continue
-                in_item = list_item_continues(previous, current)
+                finished = ends_sentence(without_code_spans(previous.text))
+                if URL_LINE.search(current.text) and not unfinished(previous.text):
+                    continue
+                if BRACKETED.search(current.text) or (finished and CALL_ALONE.search(current.text)):
+                    continue
+                if " · " in previous.text and " · " in current.text and not unfinished(previous.text):
+                    continue  # a list, where the line break separates two items
+                in_item = list_item_continues(previous, current) or label_continues(previous, current)
                 if not in_item and (previous.gap != current.gap or heads_a_line(previous.text)):
                     continue
                 length = len(lines[previous.index].body)
-                wrapped = length >= 60 and length + len(current.text.split()[0]) >= width
-                if ends_sentence(without_code_spans(previous.text)) and ARGUMENT.search(current.text):
+                first_word = current.text.split()[0]
+                wrapped = length >= 60 and length + len(first_word) >= width
+                new_entry = (
+                    bool(SENTENCE_START.search(current.text))
+                    or (not current.text.startswith("(") and bool(LABEL.search(current.text)))
+                )
+                if length > WIDEST_WRAP + 20 and not finished and new_entry:
+                    wrapped = False  # --fix made this line long by joining it, so its length says nothing about the next one
+                if finished and ARGUMENT.search(current.text):
                     continue
-                if wrapped and reads_as_prose(previous.text) and not HYPHEN_SPLIT.search(previous.text):
+                if (
+                    finished
+                    and one_line_each
+                    and length > WIDEST_WRAP
+                    and not COLON_END.search(without_code_spans(previous.text))
+                    and not SAFE_CONTINUATION.search(current.text)
+                ):
+                    continue
+                near = has_wrap and not new_entry and first_word != previous.text.split()[0] and length >= 60 and length + len(first_word) + 10 >= width
+                plain = (
+                    reads_as_prose(current.text)
+                    or bool(URL_LINE.search(current.text))
+                    or (unfinished(previous.text) and current.text.count(")") > current.text.count("("))  # it closes the bracket
+                    or (bool(FULL_STOP_END.search(current.text)) and not skip_comment_text(current.text, config_keys))
+                )
+                if not finished and plain and not is_code(current.text) and (
+                    unfinished(previous.text) or ((in_item or near) and reads_as_prose(previous.text))
+                ) and not HYPHEN_SPLIT.search(previous.text) and not COLON_END.search(without_code_spans(previous.text)):
+                    certainty: bool | None = True
+                elif wrapped and reads_as_prose(previous.text) and not HYPHEN_SPLIT.search(previous.text):
                     # The next word did not fit, so this is a wrap, unless the next line is code that the text introduces.
-                    certainty: bool | None = None
+                    certainty = None
                     if reads_as_prose(current.text) or (
                         not COLON_END.search(without_code_spans(previous.text))
                         and (
                             FULL_STOP_END.search(without_code_spans(current.text))
-                            or not (skip_comment_text(current.text, config_keys) or CODE_STATEMENT.search(current.text))
+                            or not (skip_comment_text(current.text, config_keys) or is_code(current.text))
                         )
                     ):
                         certainty = True
@@ -1007,13 +1092,14 @@ def find_violations(
     strict: bool = False,
     comment_families: frozenset[str] | None = None,
     config_keys: bool = False,
+    joined: frozenset[int] = frozenset(),
 ) -> list[Violation]:
     if mode == "prose":
         violations = find_prose_violations(lines, strict)
     elif mode == "markdown":
         violations = find_markdown_violations(lines)
     elif mode == "comments":
-        violations = find_comment_violations(lines, strict, comment_families, config_keys)
+        violations = find_comment_violations(lines, strict, comment_families, config_keys, joined)
     else:
         raise ValueError(f"unknown mode: {mode}")
     protected: set[int] = set()
@@ -1073,10 +1159,12 @@ def apply_safe_fixes(
     changed has one entry per line and is updated in place, so it still lines up with the returned text.
     """
     fixed = 0
+    made: list[bool] = [False] * len(split_physical_lines(text))  # the lines that this has joined, kept in step like changed
     while True:
         lines = split_physical_lines(text)
+        joined = frozenset(index for index, by_us in enumerate(made) if by_us)
         violations = touching_changes(
-            find_violations(lines, mode, strict, comment_families, config_keys), changed
+            find_violations(lines, mode, strict, comment_families, config_keys, joined), changed
         )
         safe = [
             violation
@@ -1091,9 +1179,11 @@ def apply_safe_fixes(
             continuation = current.body[violation.content_start :].strip()
             if mode == "markdown" and current.body.endswith("  "):
                 continuation += "  "  # a deliberate break after this line
-            joined = f"{previous.body.rstrip()} {continuation}"
-            lines[violation.previous_index] = PhysicalLine(joined, current.ending)
+            line = f"{previous.body.rstrip()} {continuation}"
+            lines[violation.previous_index] = PhysicalLine(line, current.ending)
             del lines[violation.line_index]
+            del made[violation.line_index]
+            made[violation.previous_index] = True
             if changed is not None:
                 changed[violation.previous_index] |= changed.pop(violation.line_index)
         text = "".join(line.body + line.ending for line in lines)
