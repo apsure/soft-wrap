@@ -169,6 +169,7 @@ class MarkdownTest(unittest.TestCase):
         self.assert_left_alone("[![CI](a.svg)](b)\n[![Gem](c.svg)](d)\n")
         self.assert_left_alone("<!-- A note\nover two lines.\nAnd three. -->\n")
         self.assert_left_alone("<pre>\nOne.\nTwo.\n</pre>\n")
+        self.assert_left_alone('<img align="right"\n  alt="A logo">\n')
         self.assert_left_alone("$$\na = b\nc = d\n$$\n")
         self.assert_left_alone("Text.\n\n    code.\n    more.\n")
         self.assert_left_alone("[one]: https://example.com\n[two]: https://example.com\n")
@@ -176,6 +177,27 @@ class MarkdownTest(unittest.TestCase):
     def test_checks_what_follows_a_table_or_an_unclosed_tag(self):
         self.assert_fixed("a | b\n--- | ---\n1 | 2\n- One. Two.\n", "a | b\n--- | ---\n1 | 2\n- One.\n  Two.\n")
         self.assert_fixed("Prices in $$ or <!-- are odd.\n\nOne. Two.\n", "Prices in $$ or <!-- are odd.\n\nOne.\nTwo.\n")
+
+    def test_leaves_code_that_looks_like_a_list_alone(self):
+        self.assert_left_alone("Example:\n\n    - name: Install nginx.\n      become: true\n      2nd: x\n")
+        self.assert_left_alone("- Item.\n\n      - name: x.\n        become: true\n")
+
+    def test_joins_a_later_paragraph_of_a_list_item(self):
+        self.assert_fixed("1.  First.\n\n    More. Text.\n", "1.  First.\n\n    More.\n    Text.\n")
+        self.assert_fixed("- [ ] A.\n  - B.\n\n    C. D.\n", "- [ ] A.\n  - B.\n\n    C.\n    D.\n")
+
+    def test_leaves_empty_items_underlines_and_other_front_matter_alone(self):
+        self.assert_left_alone("### Steps\n1.\n2.\n3.\n")
+        self.assert_left_alone("Release notes\n--\n\nTitle\n=\n")
+        self.assert_left_alone('+++\ntitle = "x"\nDraft = 1\n+++\n')
+        self.assert_left_alone("*[HTML]: Hyper\n*[W3C]: World\n")
+        self.assert_left_alone("!!! note\n    This is one.\n    And two.\n")
+        self.assert_left_alone("{% highlight ruby %}\none\ntwo\n{% endhighlight %}\n")
+
+    def test_a_heading_underline_in_other_prose_is_not_a_fence(self):
+        source = "One\n~~~~~~\n\nText that\nwraps.\n\nTwo\n~~~\n\nText that\nwraps.\n"
+
+        self.assertEqual([4, 10], [item.line_index for item in SOFT_WRAP.analyze_text(source, "prose")])
 
     def test_a_fence_ends_only_at_its_own_closing_fence(self):
         self.assert_left_alone("````md\n```sh\none\n```\ntwo\nthree\n````\n")
@@ -276,6 +298,28 @@ class ChangedTest(unittest.TestCase):
         self.write("guide.md", self.OLD + "\n++ b/app.rb\n\nAdded.\nText.\n")
 
         self.assertIn("guide.md:11:1: SW001", self.run_checker()[1])
+
+    def test_exclude_covers_a_folder(self):
+        (self.root / "generated").mkdir()
+        self.write("generated/api.md", "Two\nthree.\n")
+
+        status, _output = self.run_checker("--fix", "--exclude", "generated")
+
+        self.assertEqual(0, status)
+        self.assertEqual("Two\nthree.\n", self.read("generated/api.md"))
+
+    def test_checks_a_file_that_git_calls_binary(self):
+        self.write(".gitattributes", "*.md -diff\n")
+        self.write("guide.md", self.OLD + "\nAdded.\nText.\n")
+
+        self.assertIn("guide.md:9:1: SW001", self.run_checker()[1])
+
+    def test_a_form_feed_does_not_shift_the_changed_lines(self):
+        self.write("guide.md", "Page.\f\n\n" + self.OLD)
+        self.git("commit", "-q", "-am", "x")
+        self.write("guide.md", "Page.\f\n\n" + self.OLD.replace("text here", "words here"))
+
+        self.assertEqual(2, self.run_checker("--base", "HEAD")[1].count("SW001"))
 
     def test_an_unknown_base_is_an_error_and_not_a_pass(self):
         status, output = self.run_checker("--base", "nowhere")

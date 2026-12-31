@@ -255,11 +255,12 @@ FENCE = re.compile(
 )
 RAW_HTML_BLOCK = re.compile(r"<(?P<tag>pre|script|style|textarea)\b", re.IGNORECASE)
 TABLE_DELIMITER = re.compile(r"^[ \t>]*(?=.*\|)\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
-# Callouts, template tags, definitions, directives, imports and rows of images each mean something on a line of their own.
+# Heading underlines, empty list items, callouts, abbreviations, template tags, definitions, directives, imports and rows of images each mean something on a line of their own.
 MARKDOWN_STRUCTURE = re.compile(
-    r"^(?:<!--|\{[%{]|\[![A-Za-z]+\]|:[ \t]|:::|(?:import|export)\s.*['\"{*]|"
+    r"^(?:(?:=+|-+|[+*]|\d+[.)])$|(?:!!!|\?\?\?\+?|===)\s|\*\[[^]]+\]:|<!--|\{[%{]|\[![A-Za-z]+\]|:[ \t]|:::|(?:import|export)\s.*['\"{*]|"
     r"(?:\[?!\[[^]]*\](?:\([^)]*\)|\[[^]]*\])(?:\](?:\([^)]*\)|\[[^]]*\]))?[ \t]*)+$)"
 )
+MARKDOWN_ITEM = re.compile(r"^(?:[-+*]|\d+[.)])(?P<gap>[ \t]+|$)")
 MARKDOWN_LABEL = re.compile(r"^(?:(?:\*\*|__)[^*_]+(?:\*\*|__)|[A-Z][\w-]*(?: [\w-]+){0,2}:(?:\s|$))")
 ALIGNED_COLUMNS = re.compile(r"[^\s.!?:][ \t]{2,}\S")
 HTML_BREAK_END = re.compile(r"<br\s*/?>$", re.IGNORECASE)
@@ -317,11 +318,13 @@ class ProseLine:
     content_start: int
     skip: bool
     explicit_break: bool
+    text_column: int  # where the text of a list item starts; anything four further in is code
 
 
 def split_physical_lines(text: str) -> list[PhysicalLine]:
     lines: list[PhysicalLine] = []
-    for raw in text.splitlines(keepends=True):
+    # Not splitlines(), which also splits at a form feed and others that Git and editors keep inside a line.
+    for raw in re.findall(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+", text):
         if raw.endswith("\r\n"):
             lines.append(PhysicalLine(raw[:-2], "\r\n"))
         elif raw.endswith(("\n", "\r")):
@@ -500,18 +503,20 @@ def find_comment_violations(
     return violations
 
 
-def prose_skip_mask(lines: Sequence[PhysicalLine]) -> list[bool]:
+def prose_skip_mask(lines: Sequence[PhysicalLine], markdown: bool = False) -> list[bool]:
     skipped = [False] * len(lines)
-    in_frontmatter = bool(lines and lines[0].body.strip() == "---")
+    in_frontmatter = bool(lines and lines[0].body.strip() in ({"---", "+++"} if markdown else {"---"}))
     fence = ""
     for index, line in enumerate(lines):
         stripped = line.body.strip()
         if in_frontmatter:
             skipped[index] = True
-            if index > 0 and stripped in {"---", "..."}:
+            if index > 0 and stripped in {"---", "...", "+++"}:
                 in_frontmatter = False
             continue
         match = FENCE.match(line.body)
+        if match and match["fence"][0] == "~" and not markdown:
+            match = None  # reStructuredText underlines a heading with these
         if fence:
             skipped[index] = True
             if match and match["fence"].startswith(fence) and not match["rest"].strip():
@@ -524,7 +529,7 @@ def prose_skip_mask(lines: Sequence[PhysicalLine]) -> list[bool]:
 
 def markdown_skip_mask(lines: Sequence[PhysicalLine]) -> list[bool]:
     """Also skip multi-line HTML comments, raw HTML, display math and tables."""
-    skipped = prose_skip_mask(lines)
+    skipped = prose_skip_mask(lines, markdown=True)
     closing: str | None = None
     in_table = False
     for index, line in enumerate(lines):
@@ -549,8 +554,12 @@ def markdown_skip_mask(lines: Sequence[PhysicalLine]) -> list[bool]:
             closing = "-->"
         elif raw_block and f"</{raw_block['tag'].lower()}>" not in text.lower():
             closing = f"</{raw_block['tag'].lower()}>"
+        elif re.match(r"[ \t>]*</?[A-Za-z][^>]*$", text):
+            closing = ">"  # a tag with its attributes on the lines below
         elif text.strip().startswith("$$") and text.count("$$") % 2:
             closing = "$$"
+        elif re.match(r"\s*\{%-?\s*highlight\b", text):
+            closing = "endhighlight"
         elif text.strip() == "\\[":
             closing = "\\]"
         # Something that is never closed must not hide the rest of the file.
@@ -599,9 +608,17 @@ def parse_prose_line(
         structural = structural or bool(
             TABULAR.search(text) or DEFINITION_ITEM.search(text) or SKIP_LINE.search(text)
         )
+    indent_width = len((indent + leading).expandtabs(4))
+    text_column = 0
+    item = MARKDOWN_ITEM.match(logical)
+    if item:
+        marker = item.group()[: item.start("gap")]
+        text_column = len((indent + leading + item.group()).expandtabs(4))
+        if not logical[item.end() :] or text_column > indent_width + len(marker) + 4:
+            text_column = indent_width + len(marker) + 1
     return ProseLine(
         index=index,
-        indent_width=len((indent + leading).expandtabs(4)),
+        indent_width=indent_width,
         quote_depth=quotes.count(">"),
         kind=kind,
         marker_width=marker_width,
@@ -610,6 +627,7 @@ def parse_prose_line(
         skip=structural,
         explicit_break=line.body.endswith(("  ", "\\"))
         or (markdown and bool(HTML_BREAK_END.search(stripped))),
+        text_column=text_column,
     )
 
 
@@ -690,11 +708,26 @@ def find_markdown_violations(lines: Sequence[PhysicalLine]) -> list[Violation]:
     ]
     violations: list[Violation] = []
     previous: ProseLine | None = None
+    columns: list[int] = []  # where the text starts in each list that is still open
+    quote_depth = 0
     for current in parsed:
+        if masked[current.index] or not lines[current.index].body.strip():
+            previous = None
+            continue
+        if previous is None:
+            if current.quote_depth != quote_depth:
+                columns.clear()
+            while columns and current.indent_width < columns[-1]:
+                columns.pop()
+        quote_depth = current.quote_depth
         # A line indented this far is code, unless it carries on a paragraph.
-        if current.skip or (
-            previous is None and current.kind == "plain" and current.indent_width >= 4
-        ):
+        if previous is None and current.indent_width >= (columns[-1] if columns else 0) + 4:
+            continue
+        if current.text_column:
+            while columns and current.indent_width < columns[-1]:
+                columns.pop()
+            columns.append(current.text_column)
+        if current.skip:
             previous = None
             continue
         if (
@@ -910,6 +943,12 @@ def excluded(path: Path, patterns: Sequence[str]) -> bool:
     )
 
 
+def in_excluded_folder(path: Path, patterns: Sequence[str]) -> bool:
+    root = project_root(path)
+    folders = [parent for parent in path.resolve().parents if root and root in parent.parents]
+    return any(excluded(folder, patterns) for folder in folders)
+
+
 def license_name(path: Path) -> bool:
     name = path.name.lower()
     return any(fnmatch.fnmatch(name, pattern) for pattern in DEFAULT_EXCLUDED_NAMES)
@@ -1100,7 +1139,7 @@ def changed_files(root: Path, base: str | None) -> tuple[dict[Path, set[int] | N
     commit, name = comparison_commit(root, base)
     diff = run_git(
         root, "-c", "core.quotePath=false", "diff", "-U0", "--find-renames", "--no-color", "--no-ext-diff",
-        "--no-textconv", "--submodule=short", "--no-relative", "--diff-filter=d", "--src-prefix=", "--dst-prefix=", commit, "--",
+        "--no-textconv", "--submodule=short", "--no-relative", "--text", "--inter-hunk-context=0", "--diff-filter=d", "--src-prefix=", "--dst-prefix=", commit, "--",
     )
     untracked = run_git(root, "ls-files", "--others", "--exclude-standard", "-z")
     files: dict[Path, set[int] | None] = {
@@ -1232,7 +1271,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"--changed: {error}", file=sys.stderr)
             return 2
         if not args.paths:
-            paths = [str(path) for path in sorted(changes) if args.mode != "auto" or infer_mode(path)]
+            paths = [
+                str(path)
+                for path in sorted(changes)
+                if (args.mode != "auto" or infer_mode(path)) and not in_excluded_folder(path, args.exclude)
+            ]
     files, collection_errors = collect_files(
         paths, args.mode, args.exclude, args.default_excludes
     )
