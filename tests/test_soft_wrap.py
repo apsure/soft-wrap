@@ -372,6 +372,66 @@ class CommentTest(unittest.TestCase):
             corrected,
         )
 
+    def fix(self, source, name="app.rb"):
+        path = Path(name)
+        return SOFT_WRAP.apply_safe_fixes(
+            source, "comments", SOFT_WRAP.comment_families_for(path), path.suffix in SOFT_WRAP.YAML_SUFFIXES
+        )[0]
+
+    def test_joins_the_sentences_of_a_paragraph_and_keeps_paragraphs_apart(self):
+        self.assertEqual(
+            "# The first sentence is here. The second one follows.\n#\n# A new paragraph starts.\n",
+            self.fix("# The first sentence is here.\n# The second one follows.\n#\n# A new paragraph starts.\n"),
+        )
+
+    def test_joins_a_full_line_whatever_the_next_one_starts_with(self):
+        full = "# Yields each travel time whose end is on another clock than the trip has, so"
+        for rest in ("Google can place it.", "{ low:, high: } is the shape.", "=after works.", ":invalid."):
+            with self.subTest(rest):
+                self.assertEqual(f"{full} {rest}\n", self.fix(f"{full}\n# {rest}\n"))
+
+    def test_leaves_comments_that_are_not_running_text_alone(self):
+        full = "# The rest of this line is long enough to have been wrapped by the editor here"
+        for source in (
+            f"{full}\n# - an item\n# - another item\n",
+            f"{full}\n# (1) an item\n# (2) another item\n",
+            f"{full}\n# rubocop:disable Style/Foo\n",
+            f"{full}\n# @param name [String] the name\n",
+            full + "\n# config.cache = { a: 1 }\n",
+            "# ── ruby build deps ─────────\n# Native extensions need these packages.\n",
+            "# It returns the stops in order.\n# scope: the trip it reads them from\n",
+            '# Sample payload\n#     "title": "Add a cache",\n#     "description": "It is slow",\n',
+            "# See the documentation for more\n# Lines above are kept short\n",
+            "# Example:\n# ```\n# some words that\n# look like text\n# ```\n",
+            "# return unless valid?\n# Trip.find_by(id: 1)\n",
+        ):
+            with self.subTest(source):
+                self.assertEqual(source, self.fix(source))
+
+    def test_a_todo_can_run_on(self):
+        self.assertEqual("# TODO: Remove this once the old rows are gone.\n", self.fix("# TODO: Remove this once the\n# old rows are gone.\n"))
+
+    def test_leaves_text_inside_strings_alone(self):
+        wrapped = "# This text is part of\n# the string and must stay.\n"
+        self.assertEqual(f"x = <<~SH\n{wrapped}SH\n", self.fix(f"x = <<~SH\n{wrapped}SH\n"))
+        self.assertEqual(f"run(<<~A, <<~'B')\nA\n{wrapped}B\n", self.fix(f"run(<<~A, <<~'B')\nA\n{wrapped}B\n"))
+        self.assertEqual(f"x = 1\n__END__\n{wrapped}", self.fix(f"x = 1\n__END__\n{wrapped}"))
+        self.assertEqual(f'x = """\n{wrapped}"""\n', self.fix(f'x = """\n{wrapped}"""\n', "a.py"))
+        script = "const x = `\n// This text is part of\n// the string.\n`;\n"
+        self.assertEqual(script, self.fix(script, "a.js"))
+        block = "body: |\n  # This text is part of\n  # the value.\nother: 1\n"
+        self.assertEqual(block, self.fix(block, "a.yml"))
+
+    def test_checks_what_follows_a_string(self):
+        after = "# This text is not part of\n# the string.\n"
+        for before, name in (("x = <<~A\nhi\nA\n", "a.rb"), ("body: |\n  hi\n", "a.yml"), ("run: |\n", "a.yml"), ("class << self\n", "a.rb")):
+            with self.subTest(before):
+                self.assertEqual(f"{before}# This text is not part of the string.\n", self.fix(before + after, name))
+
+    def test_reports_a_comment_over_the_limit(self):
+        found = SOFT_WRAP.analyze_text("# " + "some more words " * 70 + "\n", "comments")
+        self.assertEqual(["SW004"], [item.code for item in found])
+
     def test_treats_an_abbreviation_as_mid_sentence(self):
         source = "// Retry transient failures, e.g.\n// network timeouts.\n"
 
@@ -472,7 +532,7 @@ class CommentTest(unittest.TestCase):
 
     def test_strict_mode_allows_a_new_sentence_after_a_command_or_url(self):
         source = """# Run explicitly: bin/rails runner script/backfill.rb
-# Only synthetic cases are written.
+#
 # Check spelling with https://github.com/crate-ci/typos
 # If the spelling is incorrect, fix it.
 """
@@ -561,6 +621,19 @@ class FileCollectionTest(unittest.TestCase):
 
             self.assertEqual([], errors)
             self.assertEqual([root / "README.md"], [path for path, _mode in files])
+
+    def test_a_scan_leaves_text_data_and_fixtures_out(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "test" / "fixtures").mkdir(parents=True)
+            for name in ("data.txt", "test/fixtures/page.md", "guide.md"):
+                (root / name).write_text("One.\nTwo.\n", encoding="utf-8")
+
+            scanned, _errors = SOFT_WRAP.collect_files([str(root)], "auto", [])
+            named, _errors = SOFT_WRAP.collect_files([str(root / "data.txt")], "auto", [])
+
+            self.assertEqual([root / "guide.md"], [path for path, _mode in scanned])
+            self.assertEqual([(root / "data.txt", "prose")], named)
 
     def test_scans_extensionless_scripts_by_their_shebang(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

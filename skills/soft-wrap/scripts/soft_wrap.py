@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Find and fix physical newlines that split a Markdown paragraph, or a sentence anywhere else."""
+"""Find and fix physical newlines that split a paragraph, or in a plain text file a sentence."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ UNCLEAR_MESSAGE = "This continues the line above. Join the two lines, or put a b
 # A change anywhere in a line marks the whole line in a diff, so past this size a reader can't see what changed.
 PARAGRAPH_LIMIT = 1000
 
-# In these a paragraph is one line. Other prose files keep sentence breaks, because a .txt file is often a list of values.
+# Here, and in code comments, a paragraph is one line. Other prose files keep sentence breaks, because a .txt file is often a list of values.
 MARKDOWN_SUFFIXES = {".markdown", ".md", ".mdx"}
 
 PROSE_SUFFIXES = {
@@ -178,7 +178,14 @@ DEFAULT_EXCLUDED_NAMES = (
 
 IGNORE_FILE = ".soft-wrap-ignore"
 
+# A .txt file is mostly data, so a scan leaves it out and it is only checked when named.
+NAMED_ONLY_SUFFIXES = {".text", ".txt"}
+
 IGNORED_DIRECTORIES = {
+    "__snapshots__",
+    "cassettes",
+    "fixtures",
+    "testdata",
     ".git",
     ".hg",
     ".mypy_cache",
@@ -225,6 +232,26 @@ COMMAND_START = r"(?:\$\s+|\.{1,2}/|~/|(?:bin|exe|sbin|script)/)"
 COMMAND_LIKE = re.compile(
     rf"^(?:{COMMAND_START}|[\w.-]+(?:\s+[\w.:-]+)?\s+--?[A-Za-z])"
 )
+# Lines that a tool reads, or that head a section, stay apart from the text around them.
+COMMENT_DIRECTIVE = re.compile(
+    r"^(?:=+\s|@example\b|MARK\b|pragma\b|region\b|endregion\b|#(?:region|endregion)\b|syntax=|typed:|vim:|ex:|coding[:=]|"
+    r"(?:warn_indent|shareable_constant_value|erb|locals|herb|brakeman|reek|shellcheck|swiftlint|swiftformat|swift-format|eslint|"
+    r"prettier|biome|stylelint|istanbul|c8|v8|jshint|jslint|global|globals|noqa|nosec|type|pylint|ruff|mypy|fmt|isort|flake8|"
+    r"yamllint|checkov|tfsec|hadolint|nolint|go|gitleaks|sourceMappingURL|soft-wrap)(?:-[\w-]+|:\S|:\s*\w+[-=]|\s+(?:disable|enable|ignore|off|on)\b|:ignore|=))"
+)
+COMMENT_TAG = re.compile(r"^(?:FIXME|HACK|NOTE|OPTIMIZE|REVIEW|TODO)\b")
+LETTERED_ITEM = re.compile(r"^(?:\(?(?:\d+|[a-zA-Z]|[ivx]+)[.)]|[•◦▪–—*+-])\s")
+CODE_KEYWORD = re.compile(
+    r"^(?:break|case|elsif|if|next|puts|raise|return|unless|until|when|while|yield|const|let|var|func|function|assert\w*|expect)\b"
+)
+PLAIN_WORDS = re.compile(r"(?:^|[\s(\"'])[A-Za-z][A-Za-z'’-]*,? [a-z][a-z'’-]*,? [a-z][a-z'’-]*")
+DECORATION = re.compile(r"^[^\w\s\"'`(\[<@:.$/]{3,}|[^\w\s\"'`)\]>.!?/]{4,}$|^[─━═]")
+# "timeout: how long to wait" under a finished sentence describes the next argument.
+ARGUMENT = re.compile(r"^[a-z_][\w.-]*(?:, [a-z_][\w.-]*)*:\s")
+HEREDOC = re.compile(r"<<[~-]?(?P<quote>[\"'`]?)(?P<name>[A-Za-z_]\w*)(?P=quote)")
+YAML_BLOCK = re.compile(r"^(?P<indent>[ ]*(?:- +)*)(?:(?P<key>[\w.\"'-]+):)?[^#]*(?:^|[\s:])[|>][+-]?\d?[+-]?\s*$")
+YAML_SCRIPT_KEYS = {"after_script", "before_script", "command", "entrypoint", "run", "script"}
+QUOTED = re.compile(r"\"[^\"]*\"|(?<!\w)'[^']*'(?!\w)")
 LITERAL_ARGUMENT = r"(?:\"[^\"]*\"|'[^']*'|:\w+|\w+:\s*\S+)"
 CALL_WITH_LITERAL = re.compile(
     rf"^[a-z_]\w*[!?]?\s+{LITERAL_ARGUMENT}(?:\s*,\s*{LITERAL_ARGUMENT})*$"
@@ -439,9 +466,14 @@ def break_certainty(previous: str, current: str, strict: bool) -> bool | None:
     return certainty
 
 
-def skip_comment_text(text: str, config_keys: bool = False) -> bool:
+def skip_comment_text(text: str, config_keys: bool = False, before: bool = False) -> bool:
+    """Whether a comment line is not running text. With before, whether nothing may be joined onto its end."""
+    if before and COMMENT_TAG.search(text):
+        text = COMMENT_TAG.sub("", text).lstrip(" :")
+    text = without_code_spans(text)
     return bool(
         SKIP_LINE.search(text)
+        or COMMENT_DIRECTIVE.search(text)
         or COMMENT_MARKUP.search(text)
         or TABULAR.search(text)
         or CODE_LIKE.search(text)
@@ -464,10 +496,106 @@ def list_item_continues(previous: CommentLine, current: CommentLine) -> bool:
     return len(current.gap.expandtabs(4)) == text_column
 
 
+def reads_as_prose(text: str) -> bool:
+    """Whether a line has a run of plain words outside code spans and quotes, which commented-out code does not."""
+    return bool(PLAIN_WORDS.search(QUOTED.sub('""', without_code_spans(text))))
+
+
+def comment_break(previous: str, current: str, wrapped: bool) -> bool | None:
+    """Whether the break between two lines of a comment paragraph is certain, only possible, or None if it should stay."""
+    before = without_code_spans(previous)
+    if ends_sentence(before) and ARGUMENT.search(current):
+        return None
+    if not reads_as_prose(f"{previous} {current}"):
+        return False
+    certainty = break_certainty(previous, current, strict=True)
+    if certainty or HYPHEN_SPLIT.search(before) or COLON_END.search(before):
+        return certainty
+    if not STRICT_CONTINUATION.search(current):
+        return None
+    if not ends_sentence(before):
+        # A capital or a number may start a new thought, so join it only when the line above was full.
+        return certainty if certainty is None else wrapped
+    if before.endswith(("?", "!")) and CODE_KEYWORD.search(before):
+        return None  # code, such as "return unless valid?"
+    return True
+
+
 def license_block(block: Sequence[CommentLine]) -> bool:
     if marker_family(block[0].marker) == "/*" and block[0].text.startswith("!"):
         return True
     return any(LICENSE_BLOCK.search(line.text) for line in block)
+
+
+def string_mask(
+    lines: Sequence[PhysicalLine], families: frozenset[str] | None, yaml: bool
+) -> list[bool]:
+    """Mark the lines inside a string that spans lines, where a "#" or "//" is part of the text and not a comment."""
+    masked = [False] * len(lines)
+    index = 0
+    while index < len(lines):
+        body = lines[index].body
+        index += 1
+        if parse_comment(index - 1, body, families):
+            continue
+        if body == "__END__":
+            masked[index:] = [True] * (len(lines) - index)
+            break
+        end = None
+        block = YAML_BLOCK.match(body) if yaml else None
+        if block:
+            if (block["key"] or "").strip("\"'") in YAML_SCRIPT_KEYS:
+                continue  # a shell script, whose comments are comments
+            end = index
+            while end < len(lines):
+                line = lines[end].body
+                if line.strip() and len(line) - len(line.lstrip()) <= len(block["indent"]) - (2 if "-" in block["indent"] and not block["key"] else 0):
+                    break
+                end += 1
+        elif not yaml:
+            for heredoc in HEREDOC.finditer(body):
+                start = end or index
+                end = next((at + 1 for at in range(start, len(lines)) if lines[at].body.strip() == heredoc["name"]), end)
+            quotes = ['"""', "'''"] + (["`"] if families and "//" in families else [])
+            for quote in quotes:
+                if end is None and body.count(quote) % 2:
+                    end = next((at + 1 for at in range(index, len(lines)) if lines[at].body.count(quote) % 2), None)
+        if end:
+            masked[index:end] = [True] * (end - index)
+            index = end
+    return masked
+
+
+def never_continues(text: str) -> bool:
+    """Whether a comment line starts something of its own, such as a list item or an instruction to a tool."""
+    return bool(
+        COMMENT_MARKUP.search(text)
+        or LETTERED_ITEM.search(text)
+        or COMMENT_DIRECTIVE.search(text)
+        or SKIP_LINE.search(text)
+        or DECORATION.search(text)
+        or text.startswith("@")
+    )
+
+
+def heads_a_line(text: str) -> bool:
+    """Whether nothing may be joined onto the end of a comment line. A tag such as TODO starts ordinary text."""
+    return never_continues(text) and not COMMENT_TAG.search(text) and not re.match(r"@(?!example)\w", text)
+
+
+def comment_paragraphs(block: Sequence[CommentLine]) -> list[list[CommentLine]]:
+    """Split a comment at its blank lines and leave out fenced code."""
+    paragraphs: list[list[CommentLine]] = [[]]
+    in_fence = False
+    for line in block:
+        fence = line.text.startswith(("```", "~~~"))
+        if fence:
+            in_fence = not in_fence
+        if fence or in_fence or not line.text:
+            paragraphs.append([])
+        else:
+            paragraphs[-1].append(line)
+    return [paragraph for paragraph in paragraphs if len(paragraph) > 1]
 
 
 def find_comment_violations(
@@ -477,37 +605,62 @@ def find_comment_violations(
     config_keys: bool = False,
 ) -> list[Violation]:
     violations: list[Violation] = []
+    in_string = string_mask(lines, families, config_keys)
+    if any(in_string):
+        lines = [PhysicalLine("", line.ending) if masked else line for line, masked in zip(lines, in_string)]
+    for index, line in enumerate(lines):
+        if len(line.body) > PARAGRAPH_LIMIT:
+            comment = parse_comment(index, line.body, families)
+            if comment and reads_as_prose(comment.text) and not never_continues(comment.text):
+                violations.append(too_long(lines, index, comment.content_start))
     for block in comment_blocks(lines, families):
-        texts = [line.text for line in block]
-        if license_block(block):
+        if license_block(block) or any(GENERATED_BLOCK.search(line.text) for line in block):
             continue
-        if any(GENERATED_BLOCK.search(text) for text in texts):
-            continue
-        if any(CODE_STATEMENT.search(text) for text in texts):
-            continue
-        if any(TABULAR.search(text) or DEFINITION_ITEM.search(text) for text in texts):
-            continue
-        for previous, current in zip(block, block[1:]):
-            if not previous.text or not current.text:
+        for paragraph in comment_paragraphs(block):
+            texts = [without_code_spans(line.text) for line in paragraph]
+            if any(ALIGNED_COLUMNS.search(text) or DEFINITION_ITEM.search(text) for text in texts):
                 continue
-            if skip_comment_text(current.text, config_keys):
-                continue
-            if not list_item_continues(previous, current):
-                if skip_comment_text(previous.text, config_keys) or previous.gap != current.gap:
+            has_code = any(CODE_STATEMENT.search(text) for text in texts)
+            width = min(120, max(len(lines[line.index].body) for line in paragraph))
+            for previous, current in zip(paragraph, paragraph[1:]):
+                if never_continues(current.text):
                     continue
-            certainty = break_certainty(previous.text, current.text, strict)
-            if certainty is None:
-                continue
-            violations.append(
-                Violation(
-                    previous_index=previous.index,
-                    line_index=current.index,
-                    content_start=current.content_start,
-                    certain=certainty,
-                    code="SW001" if certainty else "SW002",
-                    message=MESSAGE if certainty else f"Possible hard wrap: {MESSAGE}",
+                in_item = list_item_continues(previous, current)
+                if not in_item and (previous.gap != current.gap or heads_a_line(previous.text)):
+                    continue
+                length = len(lines[previous.index].body)
+                wrapped = length >= 60 and length + len(current.text.split()[0]) >= width
+                if ends_sentence(without_code_spans(previous.text)) and ARGUMENT.search(current.text):
+                    continue
+                if wrapped and reads_as_prose(previous.text) and not HYPHEN_SPLIT.search(previous.text):
+                    # The next word did not fit, so this is a wrap, unless the next line is code that the text introduces.
+                    certainty: bool | None = None
+                    if reads_as_prose(current.text) or (
+                        not COLON_END.search(without_code_spans(previous.text))
+                        and (
+                            FULL_STOP_END.search(without_code_spans(current.text))
+                            or not (skip_comment_text(current.text, config_keys) or CODE_STATEMENT.search(current.text))
+                        )
+                    ):
+                        certainty = True
+                elif has_code or skip_comment_text(current.text, config_keys):
+                    continue
+                elif not in_item and skip_comment_text(previous.text, config_keys, before=True):
+                    continue
+                else:
+                    certainty = comment_break(previous.text, current.text, wrapped)
+                if certainty is None or not (certainty or strict):
+                    continue
+                violations.append(
+                    Violation(
+                        previous_index=previous.index,
+                        line_index=current.index,
+                        content_start=current.content_start,
+                        certain=certainty,
+                        code="SW001" if certainty else "SW002",
+                        message=MARKDOWN_MESSAGE if certainty else f"Possible hard wrap: {MARKDOWN_MESSAGE}",
+                    )
                 )
-            )
     return violations
 
 
@@ -697,6 +850,17 @@ def find_prose_violations(
     return violations
 
 
+def too_long(lines: Sequence[PhysicalLine], index: int, content_start: int) -> Violation:
+    return Violation(
+        previous_index=index,
+        line_index=index,
+        content_start=content_start,
+        certain=False,
+        code="SW004",
+        message=f"This paragraph is {len(lines[index].body)} characters, and the limit is {PARAGRAPH_LIMIT}. Split it, or turn it into a list.",
+    )
+
+
 def joins_cleanly(previous: ProseLine, current: ProseLine) -> bool:
     """Whether a break inside a Markdown paragraph is plainly a wrap, rather than two things the writer may have meant to keep apart."""
     before = without_code_spans(previous.text)
@@ -767,18 +931,8 @@ def find_markdown_violations(lines: Sequence[PhysicalLine]) -> list[Violation]:
                     message=MARKDOWN_MESSAGE if clean else UNCLEAR_MESSAGE,
                 )
             )
-        length = len(lines[current.index].body)
-        if length > PARAGRAPH_LIMIT:
-            violations.append(
-                Violation(
-                    previous_index=current.index,
-                    line_index=current.index,
-                    content_start=current.content_start,
-                    certain=False,
-                    code="SW004",
-                    message=f"This paragraph is {length} characters, and the limit is {PARAGRAPH_LIMIT}. Split it, or turn it into a list.",
-                )
-            )
+        if len(lines[current.index].body) > PARAGRAPH_LIMIT:
+            violations.append(too_long(lines, current.index, current.content_start))
         previous = current
     return violations
 
@@ -812,7 +966,7 @@ def find_violations(
 def touching_changes(
     violations: Sequence[Violation], changed: Sequence[bool] | None
 ) -> list[Violation]:
-    """Keep the findings in a paragraph, or outside Markdown a sentence, that has a changed line. None keeps all of them."""
+    """Keep the findings in a paragraph, or in plain text a sentence, that has a changed line. None keeps all of them."""
     if changed is None:
         return list(violations)
     kept: list[Violation] = []
@@ -1067,7 +1221,7 @@ def walk_directory(
                 continue
             if ignored_by_project(path):
                 continue
-            if infer_mode(path) is not None:
+            if infer_mode(path) is not None and path.suffix.lower() not in NAMED_ONLY_SUFFIXES:
                 yield path
 
 
@@ -1224,13 +1378,13 @@ def check_file(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Find hard line breaks inside Markdown paragraphs, and inside sentences in comments and other prose."
+        description="Find hard line breaks inside paragraphs in Markdown and code comments, and inside sentences in plain text."
     )
     parser.add_argument("paths", nargs="*", help="files or directories; the default is the working directory, or with --changed the whole repository")
     parser.add_argument(
         "--changed",
         action="store_true",
-        help="check only the paragraphs and sentences this Git branch changed, committed or not",
+        help="check only the paragraphs this Git branch changed, committed or not",
     )
     parser.add_argument(
         "--base",
@@ -1294,7 +1448,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             paths = [
                 str(path)
                 for path in sorted(changes)
-                if (args.mode != "auto" or infer_mode(path)) and not in_excluded_folder(path, args.exclude)
+                if (args.mode != "auto" or infer_mode(path))
+                and path.suffix.lower() not in NAMED_ONLY_SUFFIXES
+                and not in_excluded_folder(path, args.exclude)
             ]
     files, collection_errors = collect_files(
         paths, args.mode, args.exclude, args.default_excludes
