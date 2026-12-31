@@ -234,10 +234,12 @@ COMMAND_LIKE = re.compile(
 )
 # Lines that a tool reads, or that head a section, stay apart from the text around them.
 COMMENT_DIRECTIVE = re.compile(
-    r"^(?:=+\s|@example\b|MARK\b|pragma\b|region\b|endregion\b|#(?:region|endregion)\b|syntax=|typed:|vim:|ex:|coding[:=]|"
+    r"^(?:=+\s|@example\b|MARK\b|pragma\b|region\b|endregion\b|#(?:region|endregion)\b|:[\w-]+:(?:\s|$)|%%|\+[a-z]\w*(?:\s|$)|<reference\b|noqa\b|nosemgrep\b|NOLINT|i18n-tasks-use\b|(?:deno|oxlint)-\w|"
+    r"(?:renovate|cspell|steep|phpcs|dprint|sqlfluff)\b:|clang-format (?:on|off)\b|syntax=|typed:|vim:|ex:|coding[:=]|"
     r"(?:warn_indent|shareable_constant_value|erb|locals|herb|brakeman|reek|shellcheck|swiftlint|swiftformat|swift-format|eslint|"
     r"prettier|biome|stylelint|istanbul|c8|v8|jshint|jslint|global|globals|noqa|nosec|type|pylint|ruff|mypy|fmt|isort|flake8|"
-    r"yamllint|checkov|tfsec|hadolint|nolint|go|gitleaks|sourceMappingURL|soft-wrap)(?:-[\w-]+|:\S|:\s*\w+[-=]|\s+(?:disable|enable|ignore|off|on)\b|:ignore|=))"
+    r"yamllint|checkov|tfsec|hadolint|nolint|go|gitleaks|sourceMappingURL|soft-wrap)(?:-[\w-]+|:\S|\s+[\w-]+=\S|:\s*\w+[-=]|\s+(?:disable|enable|ignore|off|on)\b|:ignore|=)|"
+    r"[a-z][\w-]*(?::[a-z][\w-]*| [\w-]+=\S+)$)"
 )
 COMMENT_TAG = re.compile(r"^(?:FIXME|HACK|NOTE|OPTIMIZE|REVIEW|TODO)\b")
 LETTERED_ITEM = re.compile(r"^(?:\(?(?:\d+|[a-zA-Z]|[ivx]+)[.)]|[•◦▪–—*+-])\s")
@@ -248,9 +250,18 @@ PLAIN_WORDS = re.compile(r"(?:^|[\s(\"'])[A-Za-z][A-Za-z'’-]*,? [a-z][a-z'’-
 DECORATION = re.compile(r"^[^\w\s\"'`(\[<@:.$/]{3,}|[^\w\s\"'`)\]>.!?/]{4,}$|^[─━═]")
 # "timeout: how long to wait" under a finished sentence describes the next argument.
 ARGUMENT = re.compile(r"^[a-z_][\w.-]*(?:, [a-z_][\w.-]*)*:\s")
+# Two of these in one paragraph make a list, such as "timeout: how long to wait" above "retries: how often".
+LABEL = re.compile(r"^[\"'`(\[]?:?[A-Za-z_][\w./-]*[\"'`)\]]?(?::(?=\s|$)|\s+(?:[=—–-]|->|=>)\s)")
+SETTING = re.compile(r"^[\w.-]+:(?:\s|$)")
 HEREDOC = re.compile(r"<<[~-]?(?P<quote>[\"'`]?)(?P<name>[A-Za-z_]\w*)(?P=quote)")
-YAML_BLOCK = re.compile(r"^(?P<indent>[ ]*(?:- +)*)(?:(?P<key>[\w.\"'-]+):)?[^#]*(?:^|[\s:])[|>][+-]?\d?[+-]?\s*$")
+YAML_BLOCK = re.compile(r"^(?P<indent>[ ]*(?:- +)*)(?:(?P<key>[\w.\"'-]+):)?[^#]*(?:^|[\s:])[|>][+-]?\d?[+-]?(?:\s+#.*)?\s*$")
 YAML_SCRIPT_KEYS = {"after_script", "before_script", "command", "entrypoint", "run", "script"}
+COMPLETE_STRING = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
+RAW_STRING = re.compile(r"\br(?P<hashes>#+)\"")
+# A quote inside a regular expression, such as ["'], or at the end of one, does not open a string.
+OPENING_QUOTE = re.compile(r"(?:^|[\s=(,\[{:])\"(?!\\?['`\])]|/\w*$|#+[;,)]*$)")
+TRAILING_COMMENT = re.compile(r"(?:^|\s)(?:#|//)\s")
+UNESCAPED_QUOTE = re.compile(r"(?<!\\)\"")
 QUOTED = re.compile(r"\"[^\"]*\"|(?<!\w)'[^']*'(?!\w)")
 LITERAL_ARGUMENT = r"(?:\"[^\"]*\"|'[^']*'|:\w+|\w+:\s*\S+)"
 CALL_WITH_LITERAL = re.compile(
@@ -275,7 +286,7 @@ CODE_STATEMENT = re.compile(
     r"%[wi](?:\(|\[))"
 )
 COMMENT_LINE = re.compile(
-    r"^(?P<indent>[ \t]*)(?P<marker>//+|/\*+|\*+|#+|--+|;+|%+|!+|')(?P<gap>[ \t]*)(?P<text>.*)$"
+    r"^(?P<indent>[ \t]*)(?P<marker>//+(?:!(?=\s|$))?|/\*+|\*+|#+(?:[':](?=\s|$))?|--+|;+|%+|!+|')(?P<gap>[ \t]*)(?P<text>.*)$"
 )
 FENCE = re.compile(
     r"^[ \t]*(?:>[ \t]*|(?:[-+*]|\d+[.)])[ \t]+)*(?P<fence>`{3,}|~{3,})(?P<rest>.*)$"
@@ -404,7 +415,7 @@ def adjacent_comments(previous: CommentLine, current: CommentLine) -> bool:
         return False
     if marker_family(previous.marker) == "/*":
         return abs(len(previous.indent) - len(current.indent)) <= 1
-    return previous.indent == current.indent
+    return previous.indent == current.indent and previous.marker == current.marker
 
 
 def comment_blocks(
@@ -412,20 +423,22 @@ def comment_blocks(
 ) -> list[list[CommentLine]]:
     blocks: list[list[CommentLine]] = []
     current: list[CommentLine] = []
-    in_slash_block = False
+    in_slash_block = closed = False
     for index, line in enumerate(lines):
         parsed = parse_comment(index, line.body, families)
         if parsed and parsed.marker.startswith("*") and not in_slash_block:
             parsed = None
-        if parsed and parsed.marker.startswith("/*"):
-            in_slash_block = True
-        if parsed and (not current or adjacent_comments(current[-1], parsed)):
+        opens = bool(parsed) and parsed.marker.startswith("/*")
+        in_slash_block = in_slash_block or opens
+        # A new "/*" is a comment of its own, and nothing after a "*/" belongs to the comment it closes.
+        if parsed and (not current or (not opens and not closed and adjacent_comments(current[-1], parsed))):
             current.append(parsed)
         else:
             if len(current) > 1:
                 blocks.append(current)
             current = [parsed] if parsed else []
-        if in_slash_block and "*/" in line.body:
+        closed = in_slash_block and "*/" in line.body
+        if closed:
             in_slash_block = False
     if len(current) > 1:
         blocks.append(current)
@@ -527,6 +540,14 @@ def license_block(block: Sequence[CommentLine]) -> bool:
     return any(LICENSE_BLOCK.search(line.text) for line in block)
 
 
+def opens_string(code: str) -> bool:
+    """Whether a double-quoted string starts in this code and does not end in it."""
+    code = COMPLETE_STRING.sub("''", code)
+    quote = OPENING_QUOTE.search(code)
+    comment = TRAILING_COMMENT.search(code)
+    return bool(quote) and not (comment and comment.start() < quote.start())
+
+
 def string_mask(
     lines: Sequence[PhysicalLine], families: frozenset[str] | None, yaml: bool
 ) -> list[bool]:
@@ -552,7 +573,7 @@ def string_mask(
                 if line.strip() and len(line) - len(line.lstrip()) <= len(block["indent"]) - (2 if "-" in block["indent"] and not block["key"] else 0):
                     break
                 end += 1
-        elif not yaml:
+        else:
             for heredoc in HEREDOC.finditer(body):
                 start = end or index
                 end = next((at + 1 for at in range(start, len(lines)) if lines[at].body.strip() == heredoc["name"]), end)
@@ -560,6 +581,19 @@ def string_mask(
             for quote in quotes:
                 if end is None and body.count(quote) % 2:
                     end = next((at + 1 for at in range(index, len(lines)) if lines[at].body.count(quote) % 2), None)
+            raw = RAW_STRING.search(body)
+            if raw and end is None and '"' + raw["hashes"] not in body[raw.end() :]:
+                end = next((at + 1 for at in range(index, len(lines)) if '"' + raw["hashes"] in lines[at].body), None)
+            rest = body
+            start = index
+            while end is None or start == end:
+                if '"""' in rest or not opens_string(rest):
+                    break
+                closing = next((at for at in range(start, len(lines)) if UNESCAPED_QUOTE.search(lines[at].body)), None)
+                if closing is None:
+                    break
+                rest = lines[closing].body[UNESCAPED_QUOTE.search(lines[closing].body).end() :]
+                start = end = closing + 1
         if end:
             masked[index:end] = [True] * (end - index)
             index = end
@@ -621,9 +655,12 @@ def find_comment_violations(
             if any(ALIGNED_COLUMNS.search(text) or DEFINITION_ITEM.search(text) for text in texts):
                 continue
             has_code = any(CODE_STATEMENT.search(text) for text in texts)
+            is_list = sum(bool(LABEL.search(line.text)) for line in paragraph) > 1
             width = min(120, max(len(lines[line.index].body) for line in paragraph))
             for previous, current in zip(paragraph, paragraph[1:]):
-                if never_continues(current.text):
+                if never_continues(current.text) or (is_list and LABEL.search(current.text)):
+                    continue
+                if config_keys and SETTING.search(current.text) and not reads_as_prose(current.text):
                     continue
                 in_item = list_item_continues(previous, current)
                 if not in_item and (previous.gap != current.gap or heads_a_line(previous.text)):

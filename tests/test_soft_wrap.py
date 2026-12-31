@@ -408,6 +408,10 @@ class CommentTest(unittest.TestCase):
             with self.subTest(source):
                 self.assertEqual(source, self.fix(source))
 
+    def test_joins_a_line_that_starts_with_an_rdoc_name(self):
+        full = "# The +host+ is the name of the server that the request is sent to, and the"
+        self.assertEqual(f"{full} +port+ is its number.\n", self.fix(f"{full}\n# +port+ is its number.\n"))
+
     def test_a_todo_can_run_on(self):
         self.assertEqual("# TODO: Remove this once the old rows are gone.\n", self.fix("# TODO: Remove this once the\n# old rows are gone.\n"))
 
@@ -427,6 +431,73 @@ class CommentTest(unittest.TestCase):
         for before, name in (("x = <<~A\nhi\nA\n", "a.rb"), ("body: |\n  hi\n", "a.yml"), ("run: |\n", "a.yml"), ("class << self\n", "a.rb")):
             with self.subTest(before):
                 self.assertEqual(f"{before}# This text is not part of the string.\n", self.fix(before + after, name))
+
+    def test_leaves_two_block_comments_apart(self):
+        for source, name in (
+            ("/* Buttons that sit in the header of each page keep their own size. */\n/* Links in the footer do not. */\n", "a.css"),
+            ("/* primary colors for the header */\n/* secondary colors for the header */\n", "a.css"),
+            ("/** The name of the person as shown */ name: string\n/** the age of the person */ age: number\n", "a.ts"),
+            ("/* The first comment.\n * - ends here with these words */\n/* and another one starts here */\n", "a.js"),
+        ):
+            with self.subTest(source):
+                self.assertEqual(source, self.fix(source, name))
+
+    def test_joins_inside_one_block_comment(self):
+        self.assertEqual("/* Cache the total so that the page loads. */\n", self.fix("/* Cache the total so\n * that the page loads. */\n", "a.js"))
+
+    def test_leaves_comments_with_different_markers_apart(self):
+        for source, name in (
+            ("/// It finds the total and\n// returns it to the caller of this.\n", "a.rs"),
+            ("## Heading for the class\n# the text that belongs to the class\n", "a.rb"),
+            ("#' It finds the total of these.\n#' @param x the number\n", "a.r"),
+        ):
+            with self.subTest(source):
+                self.assertEqual(source, self.fix(source, name))
+
+    def test_keeps_the_mark_of_a_doc_comment_out_of_the_text(self):
+        self.assertEqual("//! It finds the total and returns it.\n", self.fix("//! It finds the total and\n//! returns it.\n", "a.rs"))
+        self.assertEqual("#' It finds the total and returns it.\n", self.fix("#' It finds the total and\n#' returns it.\n", "a.r"))
+
+    def test_leaves_instructions_to_tools_alone(self):
+        for directive in (
+            "shellcheck source=lib/common.sh", "shellcheck shell=bash", "noqa", "renovate: datasource=docker", "i18n-tasks-use t('a.b')",
+            "+goose Up", "%% [markdown]",
+            "steep:ignore", "nosemgrep", ":nodoc:", "clang-format off", "NOLINTNEXTLINE(foo)", "deno-fmt-ignore",
+            "oxlint-disable-next-line", "cspell:disable", '<reference types="node" />', "newtool:ignore", "newtool level=strict",
+        ):
+            with self.subTest(directive):
+                source = f"# Load the shared helpers.\n# {directive}\n# Then use each of them.\n"
+                self.assertEqual(source, self.fix(source))
+
+    def test_leaves_a_list_of_labels_alone(self):
+        for source, name in (
+            ("# timeout: how long the call may wait before it gives up and reports an error to us\n"
+             "# retries: how often the call is tried again before the error is shown to the user\n# verbose: prints more\n", "a.rb"),
+            ("# :accept — takes the connection and sends the messages that a real server would send\n"
+             "# :refuse — closes the connection\n", "a.rb"),
+            ("# Point it at another server on the network by changing the next line to its address.\n# DB_HOST: 192.168.0.2\n", "a.yml"),
+        ):
+            with self.subTest(source):
+                self.assertEqual(source, self.fix(source, name))
+
+    def test_leaves_text_inside_quoted_strings_alone(self):
+        wrapped = "# This text is part of\n# the string and must stay.\n"
+        for source, name in (
+            (f'usage="\n{wrapped}"\n', "a.sh"),
+            (f'let x = "one\n{wrapped}";\n', "a.rs"),
+            (f'let x = r#"a "b"\n{wrapped}"#;\n', "a.rs"),
+            (f'x = "one\n{wrapped}" + "two\n{wrapped}"\n', "a.rb"),
+            ("a: | # note\n  # This text is part of\n  # the value.\n", "a.yml"),
+            ("run: |\n  cat <<EOF\n  # This text is part of\n  # the file.\n  EOF\n", "a.yml"),
+        ):
+            with self.subTest(source):
+                self.assertEqual(source, self.fix(source, name))
+
+    def test_checks_a_comment_after_an_unusual_quote(self):
+        after = "# This text is not part of\n# a string.\n"
+        for before in ("x = '\"'\n", 'x = 1 # a 5" pipe\n', 'x = "a\\"b"\n', 'x = "a\nb"\n', "x = /[\"']a/\n", 'x = /b: "/\n'):
+            with self.subTest(before):
+                self.assertEqual(f"{before}# This text is not part of a string.\n", self.fix(before + after))
 
     def test_reports_a_comment_over_the_limit(self):
         found = SOFT_WRAP.analyze_text("# " + "some more words " * 70 + "\n", "comments")
