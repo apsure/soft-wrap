@@ -1,4 +1,8 @@
+import contextlib
 import importlib.util
+import io
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -127,6 +131,163 @@ continued after the break.
         source = "Read more at https://example.com/guide\nThe guide covers setup.\n"
 
         self.assertEqual([], SOFT_WRAP.analyze_text(source, "prose", strict=True))
+
+
+class MarkdownTest(unittest.TestCase):
+    def codes(self, source):
+        return [item.code for item in SOFT_WRAP.analyze_text(source, "markdown")]
+
+    def assert_fixed(self, expected, source):
+        self.assertEqual(expected, SOFT_WRAP.apply_safe_fixes(source, "markdown")[0])
+
+    def assert_left_alone(self, source):
+        self.assertEqual([], self.codes(source))
+        self.assert_fixed(source, source)
+
+    def test_joins_every_line_of_a_paragraph(self):
+        self.assert_fixed(
+            "Send this to the OpenAI API first. Then wait. 3 retries are enough.\n\nA new paragraph.\n",
+            "Send this to the\nOpenAI API first.\nThen wait.\n3 retries are enough.\n\nA new paragraph.\n",
+        )
+
+    def test_joins_a_list_item_and_a_quote(self):
+        self.assert_fixed(
+            "1. First. Second.\n    - Nested one. Two. Three.\n\n> Quoted. More.\n",
+            "1. First.\n   Second.\n    - Nested one.\n      Two.\n      Three.\n\n> Quoted.\n> More.\n",
+        )
+
+    def test_keeps_quoted_paragraphs_apart(self):
+        self.assert_left_alone("> One paragraph.\n>\n> Another paragraph.\n")
+
+    def test_keeps_deliberate_breaks_even_after_joining_the_line_before(self):
+        self.assert_left_alone("One.<br>\nTwo.\\\nThree.\n")
+        self.assert_fixed("One. Two.  \nThree.\n", "One.\nTwo.  \nThree.\n")
+
+    def test_leaves_structure_alone(self):
+        self.assert_left_alone("a | b\n--- | ---\nOne. | two\nThree. | four\n")
+        self.assert_left_alone("> [!NOTE]\n> Read this.\n")
+        self.assert_left_alone("[![CI](a.svg)](b)\n[![Gem](c.svg)](d)\n")
+        self.assert_left_alone("<!-- A note\nover two lines.\nAnd three. -->\n")
+        self.assert_left_alone("<pre>\nOne.\nTwo.\n</pre>\n")
+        self.assert_left_alone("$$\na = b\nc = d\n$$\n")
+        self.assert_left_alone("Text.\n\n    code.\n    more.\n")
+        self.assert_left_alone("[one]: https://example.com\n[two]: https://example.com\n")
+
+    def test_checks_what_follows_a_table_or_an_unclosed_tag(self):
+        self.assert_fixed("a | b\n--- | ---\n1 | 2\n- One. Two.\n", "a | b\n--- | ---\n1 | 2\n- One.\n  Two.\n")
+        self.assert_fixed("Prices in $$ or <!-- are odd.\n\nOne. Two.\n", "Prices in $$ or <!-- are odd.\n\nOne.\nTwo.\n")
+
+    def test_a_fence_ends_only_at_its_own_closing_fence(self):
+        self.assert_left_alone("````md\n```sh\none\n```\ntwo\nthree\n````\n")
+        self.assert_left_alone("- ```sh\n  one\n  two\n  ```\n")
+
+    def test_reports_but_does_not_join_lines_that_may_be_meant_to_stay_apart(self):
+        for source in (
+            "**Owner:** Sam\n**Status:** open\n",
+            "Run this:\nbin/setup\n",
+            "It ranks stock-\nsessions by size.\n",
+            "- An item.\nA new thought.\n",
+            "Returns {ok: true}\nand then stops.\n",
+        ):
+            with self.subTest(source):
+                self.assertEqual(["SW003"], self.codes(source))
+                self.assertEqual((source, 0), SOFT_WRAP.apply_safe_fixes(source, "markdown", strict=True))
+
+    def test_reports_a_paragraph_over_the_limit(self):
+        self.assertEqual(["SW004"], self.codes("a" * 1001 + "\n"))
+        self.assert_left_alone("a" * 1000 + "\n")
+        self.assert_left_alone("```\n" + "a" * 1001 + "\n```\n")
+
+    def test_other_prose_keeps_a_line_for_each_sentence_or_value(self):
+        self.assertEqual("markdown", SOFT_WRAP.infer_mode(Path("README.md")))
+        self.assertEqual("prose", SOFT_WRAP.infer_mode(Path("requirements.txt")))
+        self.assertEqual([], SOFT_WRAP.analyze_text("One.\nTwo.\n", "prose"))
+
+
+class ChangedTest(unittest.TestCase):
+    OLD = "Old text that is\nwrapped by hand.\n\nMore old\ntext here\nto edit.\n"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+        self.git("init", "-q", "-b", "main")
+        self.write("guide.md", self.OLD)
+        self.write("old name.md", self.OLD)
+        self.write("app.rb", "# Old comment\n# that wraps.\n\nx = 1\n")
+        self.commit()
+        self.git("checkout", "-q", "-b", "work")
+
+    def git(self, *arguments):
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", *identity, *arguments], check=True, capture_output=True)
+
+    def write(self, name, text):
+        (self.root / name).write_text(text, encoding="utf-8")
+
+    def read(self, name):
+        return (self.root / name).read_text(encoding="utf-8")
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "x")
+
+    def run_checker(self, *arguments):
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            status = SOFT_WRAP.main(["--changed", *arguments])
+        return status, output.getvalue() + errors.getvalue()
+
+    def test_fixes_only_the_paragraph_that_changed(self):
+        self.write("guide.md", self.OLD.replace("text here", "words here"))
+
+        status, output = self.run_checker("--fix")
+
+        self.assertEqual(0, status, output)
+        self.assertEqual("Old text that is\nwrapped by hand.\n\nMore old words here to edit.\n", self.read("guide.md"))
+        self.assertEqual("# Old comment\n# that wraps.\n\nx = 1\n", self.read("app.rb"))
+
+    def test_sees_committed_and_untracked_changes(self):
+        self.write("app.rb", "# Old comment\n# that wraps.\n\n# New comment\n# that wraps.\nx = 1\n")
+        self.commit()
+        self.write("new.md", "One.\nTwo.\n")
+
+        status, output = self.run_checker()
+
+        self.assertEqual(1, status)
+        self.assertEqual(
+            ["app.rb:5:3: SW001", "new.md:2:1: SW001"],
+            [" ".join(line.split(" ")[:2]) for line in output.splitlines()[:-1]],
+        )
+        self.assertEqual("Checked the changes in 2 files since main.", output.splitlines()[-1])
+
+    def test_a_renamed_file_is_not_all_new(self):
+        self.git("mv", "old name.md", "new name.md")
+        self.write("new name.md", self.OLD + "\nAdded.\nText.\n")
+
+        status, output = self.run_checker("new name.md")
+
+        self.assertEqual(1, status)
+        self.assertEqual(1, output.count("SW001"), output)
+
+    def test_a_changed_line_that_looks_like_a_file_header(self):
+        self.write("guide.md", self.OLD + "\n++ b/app.rb\n\nAdded.\nText.\n")
+
+        self.assertIn("guide.md:11:1: SW001", self.run_checker()[1])
+
+    def test_an_unknown_base_is_an_error_and_not_a_pass(self):
+        status, output = self.run_checker("--base", "nowhere")
+
+        self.assertEqual(2, status)
+        self.assertIn("no commit called nowhere", output)
+
+    def test_outside_a_repository_is_an_error(self):
+        with tempfile.TemporaryDirectory() as elsewhere:
+            os.chdir(elsewhere)
+            self.assertEqual(2, self.run_checker()[0])
+            os.chdir(self.root)
 
 
 class CommentTest(unittest.TestCase):
@@ -408,8 +569,8 @@ class FileCollectionTest(unittest.TestCase):
             scanned, scan_errors = SOFT_WRAP.collect_files([str(project)], "auto", [])
 
             self.assertEqual([], explicit_errors + scan_errors)
-            self.assertEqual([(readme, "prose")], explicit)
-            self.assertEqual([(readme, "prose")], scanned)
+            self.assertEqual([(readme, "markdown")], explicit)
+            self.assertEqual([(readme, "markdown")], scanned)
 
     def test_check_file_fixes_strict_findings_when_asked(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

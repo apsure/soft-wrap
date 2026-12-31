@@ -1,52 +1,60 @@
 ---
 name: soft-wrap
-description: Prevent hard line breaks inside prose sentences and keep each sentence on one physical line so editors can soft-wrap it. Use whenever Codex writes, rewrites, formats, reviews, or fixes prose in any project, including Markdown, plain text, documentation, code comments, changelogs, commit or pull-request text, and user-facing responses, or when the user requests soft wrapping, one sentence per line, or removal of mid-sentence newlines.
+description: Stop hard line breaks in the middle of prose, so text reads well in an editor and in a diff. A Markdown paragraph goes on one line, and so does each sentence in a code comment. Use whenever you write, rewrite, format, review or fix prose in any project, including Markdown, plain text, documentation, code comments, changelogs, commit or pull request text, and replies to the user, or when asked for soft wrapping or for removal of line breaks inside sentences.
 ---
 
 # Soft Wrap
 
-Keep every prose sentence on one physical line, regardless of its length, and let the editor or renderer wrap it visually.
+Never break a line to fit a width. The editor or the page wraps the text by itself.
 
 ## Apply the rule
 
-1. Inspect applicable project instructions before editing.
-2. Write each complete prose sentence on one physical line.
-3. Use a newline only after terminal punctuation, between paragraphs, or where the file format gives the newline structural meaning.
-4. Apply the rule inside headings, list items, blockquotes, documentation, and full-line code comments as well as ordinary paragraphs.
-5. Preserve line breaks in code, tables, diagrams, generated content, literal blocks, and other structures where a newline changes meaning.
-6. Do not wrap prose to a target column width.
+1. Read the project's own instructions first. Where they say something different about line breaks, they win.
+2. In Markdown, put each whole paragraph on one line, however long that line is. A list item or a quoted paragraph is one line too. This also goes for pull request text, comments on GitHub and replies to the user.
+3. Put a blank line between two paragraphs. With only a line break between them, a page shows them as one paragraph, and a diff no longer lines up the old text with the new.
+4. Keep a Markdown paragraph under 1,000 characters, and most of them far shorter. A change to one word marks the whole line as changed, so a long paragraph is hard to review. Split it, or turn it into a list.
+5. In code comments and plain text files, put each sentence on one line. A new sentence may start a new line.
+6. Keep the line breaks in code, tables, diagrams, generated files and anywhere else they mean something.
 
-For user-facing responses, inspect every newline before sending the response and join any sentence that crosses it.
+## Fix only what you touched
 
-## Check edited files
+A file may hold a lot of old text that was wrapped by hand. Leave the paragraphs you did not change as they are. Reformatting them would bury the real change in the diff. Reformat a whole file only when asked to.
 
-Run the bundled dependency-free checker on every prose or source file that was created or edited:
+## Check your changes
+
+Run this in the project's Git repository before you finish. It joins the broken lines in the paragraphs and comments your branch changed, committed or not, and leaves the rest of each file alone:
+
+```sh
+python3 <skill-dir>/scripts/soft_wrap.py --changed --fix
+```
+
+Then look at the diff, and deal with what it still reports:
+
+- **`SW001`** is a break inside a paragraph or a sentence. `--fix` joins these.
+- **`SW002`** is a possible break inside a sentence, in a comment or plain text. It only shows with `--strict`.
+- **`SW003`** is a break inside a Markdown paragraph that may have been meant, such as a list of labels or a command under a colon. Join the lines, put a blank line between them, or make them a list.
+- **`SW004`** is a Markdown paragraph over 1,000 characters. Split it.
+
+`--changed` compares with the repository's main branch. Use `--base REF` when your branch started from another one. Exit status `1` means something is left to fix, and `2` means something could not be checked.
+
+The checker does not catch everything, so read your text over as well.
+
+## Other ways to run it
+
+Name files or folders to check all of their text, without `--changed`:
 
 ```sh
 python3 <skill-dir>/scripts/soft_wrap.py path/to/file another/path
-```
-
-Use `--fix` to join high-confidence continuations, then inspect the diff and run the checker again:
-
-```sh
 python3 <skill-dir>/scripts/soft_wrap.py --fix path/to/file another/path
-python3 <skill-dir>/scripts/soft_wrap.py path/to/file another/path
 ```
 
-Use `--strict` for a final review when a continuation can begin with a proper noun, number, acronym, or inline code.
-Plain `--fix` leaves strict findings alone; review them, mark each false positive with a `soft-wrap: ignore-next-line` comment on the line above it, then run `--fix --strict` to join the rest.
+- **`--strict`** also reports a line in a comment or a plain text file that starts with a capital, a number or code, and may carry on the sentence above it. `--fix --strict` joins those too, so check them first.
+- **`--mode markdown`, `--mode prose` or `--mode comments`** is for a file type it does not know. A script with no extension is recognized by its first line.
+- **`--exclude GLOB`** skips matching files.
+- **`--no-default-excludes`** also checks generated files, and any vendored file or license text you name. All of these are skipped otherwise.
 
-```sh
-python3 <skill-dir>/scripts/soft_wrap.py --strict path/to/file another/path
-```
+## Leave something alone
 
-Pass a directory to scan supported documentation and source files recursively; extensionless scripts are checked when their shebang names a known interpreter.
-Use `--mode prose` or `--mode comments` for an unsupported extension.
-`--exclude GLOB` skips matching files, including files named on the command line.
-A project can list globs to skip in a `.soft-wrap-ignore` file at its root (the directory with `.git`), one per line; `#` starts a comment. A pattern is matched against the path from the root and against each file or directory name, so `CHANGELOG.md` or `generated/` (a trailing `/` matches only directories) skips it at any depth.
-Use it for files a tool writes without a generated header, such as a git-cliff `CHANGELOG.md`.
-Vendored directories, license texts and files whose header says they are generated are skipped by default; pass `--no-default-excludes` to check generated files, and vendored files or license texts you name on the command line (directory scans always skip dependency and build directories).
-For a rare line that must stay on its own, put a `soft-wrap: ignore-next-line` comment on the line above it.
-Exit status `1` means findings remain, and exit status `2` means a file could not be checked.
+Put a `soft-wrap: ignore-next-line` comment above a line that has to stay as it is.
 
-The checker is a conservative backstop, not permission to skip the visual review.
+A project can list files to skip in a `.soft-wrap-ignore` file beside its `.git`, one pattern to a line. `CHANGELOG.md` or `generated/` skips that name at any depth, and `#` starts a comment. Use it for files that a tool writes without saying so at the top, such as a changelog from git-cliff.

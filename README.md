@@ -1,7 +1,9 @@
 # Soft Wrap
 
-Soft Wrap is a Codex skill that keeps each prose sentence on one physical line and leaves visual wrapping to the editor.
-It applies the rule to documentation, code comments, list items, review text, and user-facing responses in any project.
+Soft Wrap is a skill that stops coding agents from breaking lines in the middle of a sentence. The editor wraps long lines by itself, so text never needs a line break to fit a width.
+
+- **In Markdown,** each paragraph is one line, with a blank line between paragraphs and at most 1,000 characters in each. That keeps a diff easy to read, and it is how GitHub shows comments best, because a comment there keeps every line break.
+- **In code comments and plain text files,** each sentence is one line. A new sentence may start a new line.
 
 The repository uses the standard skill layout:
 
@@ -13,16 +15,25 @@ skills/
     └── scripts/soft_wrap.py
 ```
 
-Install the skill by copying or symlinking `skills/soft-wrap` into your Codex skills directory, usually `~/.codex/skills/soft-wrap`.
+## Install it
 
-Run the checker directly with Python 3 and no third-party dependencies:
+Copy or link `skills/soft-wrap` into your agent's skills folder, such as `~/.claude/skills/soft-wrap` or `~/.agents/skills/soft-wrap`.
+
+## Run the checker
+
+It needs Python 3 and nothing else:
 
 ```sh
+python3 skills/soft-wrap/scripts/soft_wrap.py --changed --fix
 python3 skills/soft-wrap/scripts/soft_wrap.py README.md src/
-python3 skills/soft-wrap/scripts/soft_wrap.py --fix README.md src/
 ```
 
-The checker scans prose files and full-line comments in common source formats, skips generated or structural layouts conservatively, and exits nonzero when a finding remains.
-Use `--strict` to surface lower-confidence continuations for manual review, `--fix --strict` to join them once the false positives carry an ignore comment, and `--mode prose` or `--mode comments` for an uncommon file extension.
-List files a tool writes without a generated header, such as a git-cliff `CHANGELOG.md`, in a `.soft-wrap-ignore` file at the project root.
-Vendored directories, license texts and generated files are skipped by default; `--no-default-excludes` checks generated files, and vendored files or license texts you name on the command line, while directory scans still skip dependency and build directories. A `soft-wrap: ignore-next-line` comment keeps the line below it apart.
+The first line fixes only the paragraphs and comments your Git branch changed. The second checks everything in the files you name, and `--fix` works there too. It exits with 1 when something is left to fix, and with 2 when something could not be checked.
+
+It leaves code, tables, front matter and generated files alone, and it only joins lines when that is clearly right. [SKILL.md](skills/soft-wrap/SKILL.md) explains what each finding means, the other options, and how to leave a line or a file out.
+
+## Test it
+
+```sh
+python3 -m unittest discover -s tests
+```
