@@ -254,6 +254,13 @@ FENCE = re.compile(
     r"^[ \t]*(?:>[ \t]*|(?:[-+*]|\d+[.)])[ \t]+)*(?P<fence>`{3,}|~{3,})(?P<rest>.*)$"
 )
 RAW_HTML_BLOCK = re.compile(r"<(?P<tag>pre|script|style|textarea)\b", re.IGNORECASE)
+# Markdown takes everything from one of these to the next blank line as raw HTML.
+HTML_BLOCK = re.compile(
+    r"^[ ]{0,3}(?:>[ ]?)*</?(?:address|article|aside|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|"
+    r"fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|ol|optgroup|"
+    r"option|p|param|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)",
+    re.IGNORECASE,
+)
 TABLE_DELIMITER = re.compile(r"^[ \t>]*(?=.*\|)\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
 # Heading underlines, empty list items, callouts, abbreviations, template tags, definitions, directives, imports and rows of images each mean something on a line of their own.
 MARKDOWN_STRUCTURE = re.compile(
@@ -318,6 +325,7 @@ class ProseLine:
     content_start: int
     skip: bool
     explicit_break: bool
+    marker: str
     text_column: int  # where the text of a list item starts; anything four further in is code
 
 
@@ -515,8 +523,9 @@ def prose_skip_mask(lines: Sequence[PhysicalLine], markdown: bool = False) -> li
                 in_frontmatter = False
             continue
         match = FENCE.match(line.body)
-        if match and match["fence"][0] == "~" and not markdown:
-            match = None  # reStructuredText underlines a heading with these
+        title = lines[index - 1].body.strip() if index else ""
+        if not markdown and not fence and set(stripped) == {"~"} and 0 < len(title) <= len(stripped):
+            match = None  # reStructuredText underlines a heading this way
         if fence:
             skipped[index] = True
             if match and match["fence"].startswith(fence) and not match["rest"].strip():
@@ -532,6 +541,7 @@ def markdown_skip_mask(lines: Sequence[PhysicalLine]) -> list[bool]:
     skipped = prose_skip_mask(lines, markdown=True)
     closing: str | None = None
     in_table = False
+    in_html = False
     for index, line in enumerate(lines):
         if skipped[index]:
             continue
@@ -546,7 +556,8 @@ def markdown_skip_mask(lines: Sequence[PhysicalLine]) -> list[bool]:
         elif TABLE_DELIMITER.match(text) and index > 0 and "|" in lines[index - 1].body:
             in_table = True
             skipped[index - 1] = True
-        if in_table:
+        in_html = bool(text.strip(" \t>")) and (in_html or bool(HTML_BLOCK.match(text)))
+        if in_table or in_html:
             skipped[index] = True
             continue
         raw_block = RAW_HTML_BLOCK.search(text)
@@ -562,8 +573,9 @@ def markdown_skip_mask(lines: Sequence[PhysicalLine]) -> list[bool]:
             closing = "endhighlight"
         elif text.strip() == "\\[":
             closing = "\\]"
-        # Something that is never closed must not hide the rest of the file.
-        if closing and not any(closing in later.body.lower() for later in lines[index + 1 :]):
+        # Something that is never closed must not hide the rest of the file. A page does treat these two that way, when they start a line.
+        runs_to_end = re.match(r"[ \t>]*<(?:!--|(?:pre|script|style|textarea)\b)", text, re.IGNORECASE)
+        if closing and not runs_to_end and not any(closing in later.body.lower() for later in lines[index + 1 :]):
             closing = None
         skipped[index] = closing is not None
     return skipped
@@ -609,9 +621,10 @@ def parse_prose_line(
             TABULAR.search(text) or DEFINITION_ITEM.search(text) or SKIP_LINE.search(text)
         )
     indent_width = len((indent + leading).expandtabs(4))
+    marker = ""
     text_column = 0
     item = MARKDOWN_ITEM.match(logical)
-    if item:
+    if item and not MARKDOWN_RULE.search(logical):
         marker = item.group()[: item.start("gap")]
         text_column = len((indent + leading + item.group()).expandtabs(4))
         if not logical[item.end() :] or text_column > indent_width + len(marker) + 4:
@@ -627,6 +640,7 @@ def parse_prose_line(
         skip=structural,
         explicit_break=line.body.endswith(("  ", "\\"))
         or (markdown and bool(HTML_BREAK_END.search(stripped))),
+        marker=marker,
         text_column=text_column,
     )
 
@@ -711,19 +725,25 @@ def find_markdown_violations(lines: Sequence[PhysicalLine]) -> list[Violation]:
     columns: list[int] = []  # where the text starts in each list that is still open
     quote_depth = 0
     for current in parsed:
-        if masked[current.index] or not lines[current.index].body.strip():
+        if not lines[current.index].body.strip():
             previous = None
             continue
+        if masked[current.index] or (current.skip and not current.text_column) or current.quote_depth > quote_depth:
+            previous = None  # this ends a paragraph, so it can also end a list
         if previous is None:
             if current.quote_depth != quote_depth:
                 columns.clear()
             while columns and current.indent_width < columns[-1]:
                 columns.pop()
-        quote_depth = current.quote_depth
+            quote_depth = current.quote_depth
         # A line indented this far is code, unless it carries on a paragraph.
         if previous is None and current.indent_width >= (columns[-1] if columns else 0) + 4:
             continue
-        if current.text_column:
+        if masked[current.index]:
+            continue
+        opens_list = previous is None or columns or not re.match(r"(?!1[.)])\d", current.marker)
+        following = lines[current.index + 1].body.strip() if current.index + 1 < len(lines) else ""
+        if current.text_column and opens_list and ((current.kind == "list" and current.text) or following):
             while columns and current.indent_width < columns[-1]:
                 columns.pop()
             columns.append(current.text_column)

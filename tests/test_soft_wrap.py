@@ -182,6 +182,26 @@ class MarkdownTest(unittest.TestCase):
         self.assert_left_alone("Example:\n\n    - name: Install nginx.\n      become: true\n      2nd: x\n")
         self.assert_left_alone("- Item.\n\n      - name: x.\n        become: true\n")
 
+    def test_a_list_that_has_ended_does_not_turn_code_into_text(self):
+        code = "\n    bin/setup\n    bin/dev start\n"
+        for before in (
+            "- Item.\n## Usage\n",
+            "- Item.\n---\n",
+            "- Item.\n\n```\nx\n```\n",
+            "- Item.\n\na | b\n--- | ---\n1 | 2\n",
+            "- Item.\n\n<!-- a\nb -->\n",
+            "Text.\n\n* * *\n",
+            "It has\n14. Next.\n",
+            "1.\n",
+        ):
+            with self.subTest(before):
+                self.assertIn(code, SOFT_WRAP.apply_safe_fixes(before + code, "markdown")[0])
+
+    def test_keeps_a_fence_in_other_prose(self):
+        source = "Run:\n~~~\nmake one\nmake two\n~~~\n"
+
+        self.assertEqual((source, 0), SOFT_WRAP.apply_safe_fixes(source, "prose"))
+
     def test_joins_a_later_paragraph_of_a_list_item(self):
         self.assert_fixed("1.  First.\n\n    More. Text.\n", "1.  First.\n\n    More.\n    Text.\n")
         self.assert_fixed("- [ ] A.\n  - B.\n\n    C. D.\n", "- [ ] A.\n  - B.\n\n    C.\n    D.\n")
@@ -198,6 +218,10 @@ class MarkdownTest(unittest.TestCase):
         source = "One\n~~~~~~\n\nText that\nwraps.\n\nTwo\n~~~\n\nText that\nwraps.\n"
 
         self.assertEqual([4, 10], [item.line_index for item in SOFT_WRAP.analyze_text(source, "prose")])
+
+    def test_leaves_raw_html_alone_until_a_blank_line(self):
+        self.assert_fixed("<div>\nOne.\nTwo.\n\nThree. Four.\n</div>\n", "<div>\nOne.\nTwo.\n\nThree.\nFour.\n</div>\n")
+        self.assert_left_alone("<pre>\nOne.\n\nTwo.\nThree.\n")
 
     def test_a_fence_ends_only_at_its_own_closing_fence(self):
         self.assert_left_alone("````md\n```sh\none\n```\ntwo\nthree\n````\n")
