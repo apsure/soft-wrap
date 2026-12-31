@@ -230,11 +230,13 @@ CODE_LIKE = re.compile(r"[{}]|=>")
 TEMPLATE_TAG = re.compile(r"<%|\{\{")
 COMMAND_START = r"(?:\$\s+|\.{1,2}/|~/|(?:bin|exe|sbin|script)/)"
 COMMAND_LIKE = re.compile(
-    rf"^(?:{COMMAND_START}|[\w.-]+(?:\s+[\w.:-]+)?\s+--?[A-Za-z])"
+    rf"^(?:{COMMAND_START}|cd \S+$|(?:curl|mkdir|sudo) |export \w+=|bundle (?:exec|install)\b|(?:npm|pnpm|yarn) (?:ci|install|run)\b|"
+    r"docker (?:build|compose|exec|run)\b|git (?:add|checkout|clone|commit|fetch|pull|push|rebase)\b|"
+    r"[\w.-]+(?:\s+[\w.:-]+)?\s+--?[A-Za-z])"
 )
 # Lines that a tool reads, or that head a section, stay apart from the text around them.
 COMMENT_DIRECTIVE = re.compile(
-    r"^(?:=+\s|@example\b|MARK\b|pragma\b|region\b|endregion\b|#(?:region|endregion)\b|:[\w-]+:(?:\s|$)|%%|\+[a-z]\w*(?:\s|$)|<reference\b|noqa\b|nosemgrep\b|NOLINT|i18n-tasks-use\b|(?:deno|oxlint)-\w|"
+    r"^(?:=+\s|@example\b|MARK\b|pragma\b|region\b|endregion\b|#(?:region|endregion)\b|:[\w-]+:(?:\s|$)|%%|\+[a-z][\w-]*(?:[:\s]|$)|#{1,6}\s|<reference\b|SPDX-|noqa\b|[a-z]+[:-]ignore\b|kics-scan\b|nosemgrep\b|NOLINT|i18n-tasks-use\b|(?:deno|oxlint)-\w|"
     r"(?:renovate|cspell|steep|phpcs|dprint|sqlfluff)\b:|clang-format (?:on|off)\b|syntax=|typed:|vim:|ex:|coding[:=]|"
     r"(?:warn_indent|shareable_constant_value|erb|locals|herb|brakeman|reek|shellcheck|swiftlint|swiftformat|swift-format|eslint|"
     r"prettier|biome|stylelint|istanbul|c8|v8|jshint|jslint|global|globals|noqa|nosec|type|pylint|ruff|mypy|fmt|isort|flake8|"
@@ -251,15 +253,18 @@ DECORATION = re.compile(r"^[^\w\s\"'`(\[<@:.$/]{3,}|[^\w\s\"'`)\]>.!?/]{4,}$|^[�
 # "timeout: how long to wait" under a finished sentence describes the next argument.
 ARGUMENT = re.compile(r"^[a-z_][\w.-]*(?:, [a-z_][\w.-]*)*:\s")
 # Two of these in one paragraph make a list, such as "timeout: how long to wait" above "retries: how often".
-LABEL = re.compile(r"^[\"'`(\[]?:?[A-Za-z_][\w./-]*[\"'`)\]]?(?::(?=\s|$)|\s+(?:[=—–-]|->|=>)\s)")
+LABEL = re.compile(r"^[\"'`(\[]?(?::|\*{1,2})?[A-Za-z_][\w./-]*(?: [\w-]+(?=[ \w-]*:\s)){0,2}[\"'`)\]]?(?::(?=\s|$)|\s+(?:[=—–-]|->|=>)\s)")
 SETTING = re.compile(r"^[\w.-]+:(?:\s|$)")
-HEREDOC = re.compile(r"<<[~-]?(?P<quote>[\"'`]?)(?P<name>[A-Za-z_]\w*)(?P=quote)")
+# With a space after "<<" the name must be quoted or in capitals, because "list << item" is not a heredoc.
+HEREDOC = re.compile(
+    r"<<[~-]?(?:[ \t]+(?=[\\\"'A-Z]))?\\?(?P<quote>[\"'`])?(?P<name>[A-Za-z_](?(quote)[\w.-]*|\w*))(?(quote)(?P=quote))"
+)
 YAML_BLOCK = re.compile(r"^(?P<indent>[ ]*(?:- +)*)(?:(?P<key>[\w.\"'-]+):)?[^#]*(?:^|[\s:])[|>][+-]?\d?[+-]?(?:\s+#.*)?\s*$")
 YAML_SCRIPT_KEYS = {"after_script", "before_script", "command", "entrypoint", "run", "script"}
 COMPLETE_STRING = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
-RAW_STRING = re.compile(r"\br(?P<hashes>#+)\"")
+RAW_STRING = re.compile(r"\b[bc]?r(?P<hashes>#+)\"")
 # A quote inside a regular expression, such as ["'], or at the end of one, does not open a string.
-OPENING_QUOTE = re.compile(r"(?:^|[\s=(,\[{:])\"(?!\\?['`\])]|/\w*$|#+[;,)]*$)")
+OPENING_QUOTE = re.compile(r"(?:^|[\s=(,\[{:])[A-Za-z@$]{0,2}\"(?!\\?['`\])]|/\w*$|#+[;,)]*$)")
 TRAILING_COMMENT = re.compile(r"(?:^|\s)(?:#|//)\s")
 UNESCAPED_QUOTE = re.compile(r"(?<!\\)\"")
 QUOTED = re.compile(r"\"[^\"]*\"|(?<!\w)'[^']*'(?!\w)")
@@ -267,6 +272,7 @@ LITERAL_ARGUMENT = r"(?:\"[^\"]*\"|'[^']*'|:\w+|\w+:\s*\S+)"
 CALL_WITH_LITERAL = re.compile(
     rf"^[a-z_]\w*[!?]?\s+{LITERAL_ARGUMENT}(?:\s*,\s*{LITERAL_ARGUMENT})*$"
 )
+PREPROCESSOR = re.compile(r"^(?:define|undef|if|ifdef|ifndef|elif|endif|include)\b")
 CONFIG_KEY = re.compile(r"^[a-z_][\w.-]*:(?:\s|$)")
 COMMENT_LIST_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+")
 LICENSE_BLOCK = re.compile(r"@(?:license|preserve)\b")
@@ -576,7 +582,7 @@ def string_mask(
         else:
             for heredoc in HEREDOC.finditer(body):
                 start = end or index
-                end = next((at + 1 for at in range(start, len(lines)) if lines[at].body.strip() == heredoc["name"]), end)
+                end = next((at + 1 for at in range(start, len(lines)) if lines[at].body.strip().rstrip(";,)") == heredoc["name"]), end)
             quotes = ['"""', "'''"] + (["`"] if families and "//" in families else [])
             for quote in quotes:
                 if end is None and body.count(quote) % 2:
@@ -621,11 +627,20 @@ def comment_paragraphs(block: Sequence[CommentLine]) -> list[list[CommentLine]]:
     """Split a comment at its blank lines and leave out fenced code."""
     paragraphs: list[list[CommentLine]] = [[]]
     in_fence = False
-    for line in block:
+    widths = [len(line.gap.expandtabs(4)) for line in block]
+    normal = min((width for line, width in zip(block, widths) if line.text), default=0)
+    opener = None  # the last line with the normal indent, which says what an indented line below it is
+    for line, width in zip(block, widths):
+        if line.text and width == normal:
+            opener = line.text
+        example = line.text and width > normal and (
+            (opener or "").startswith("@example")
+            or (width >= normal + 3 and not (opener and (never_continues(opener) or LABEL.search(opener))))
+        )
         fence = line.text.startswith(("```", "~~~"))
         if fence:
             in_fence = not in_fence
-        if fence or in_fence or not line.text:
+        if fence or in_fence or example or not line.text:
             paragraphs.append([])
         else:
             paragraphs[-1].append(line)
@@ -658,6 +673,10 @@ def find_comment_violations(
             is_list = sum(bool(LABEL.search(line.text)) for line in paragraph) > 1
             width = min(120, max(len(lines[line.index].body) for line in paragraph))
             for previous, current in zip(paragraph, paragraph[1:]):
+                if not current.gap and marker_family(current.marker) == "#" and PREPROCESSOR.search(current.text):
+                    continue  # C, inside a string of another language
+                if previous.text.endswith(";") and current.text.endswith(";"):
+                    continue
                 if never_continues(current.text) or (is_list and LABEL.search(current.text)):
                     continue
                 if config_keys and SETTING.search(current.text) and not reads_as_prose(current.text):

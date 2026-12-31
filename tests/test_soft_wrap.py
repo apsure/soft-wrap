@@ -475,6 +475,7 @@ class CommentTest(unittest.TestCase):
              "# retries: how often the call is tried again before the error is shown to the user\n# verbose: prints more\n", "a.rb"),
             ("# :accept — takes the connection and sends the messages that a real server would send\n"
              "# :refuse — closes the connection\n", "a.rb"),
+            ("# max retries: how often it is tried\n# base delay: how long it waits\n", "a.rb"),
             ("# Point it at another server on the network by changing the next line to its address.\n# DB_HOST: 192.168.0.2\n", "a.yml"),
         ):
             with self.subTest(source):
@@ -492,6 +493,29 @@ class CommentTest(unittest.TestCase):
         ):
             with self.subTest(source):
                 self.assertEqual(source, self.fix(source, name))
+
+    def test_leaves_every_kind_of_heredoc_alone(self):
+        wrapped = "# This text is part of\n# the file and must stay.\n"
+        for start, end, name in (("<< EOF", "EOF", "a.sh"), ("<< 'EOF'", "EOF", "a.sh"), ("<<\\EOF", "EOF", "a.sh"), ("<<'END-OF-FILE'", "END-OF-FILE", "a.sh"), ("<<<EOT", "EOT;", "a.php")):
+            with self.subTest(start):
+                self.assertEqual(f"cat {start}\n{wrapped}{end}\n", self.fix(f"cat {start}\n{wrapped}{end}\n", name))
+        self.assertEqual("list << item\n# The text goes on here.\nitem\n", self.fix("list << item\n# The text goes\n# on here.\nitem\n"))
+
+    def test_leaves_code_examples_in_comments_alone(self):
+        for source, name in (
+            ("# @example\n#   # Skip the record when it is draft\n#   next if record.draft?\n", "a.rb"),
+            ("# @example\n#   user.reload\n#   return if foo && foo.empty?\n", "a.rb"),
+            ("# Skips the drafts.\n#\n#     take the first one\n#     and the next one\n", "a.rb"),
+            ("/// # Panics\n/// panics if the file is empty\n", "a.rs"),
+            ("-- drop table users;\n-- drop table posts;\n", "a.sql"),
+            ("# cd foo\n# bundle exec rake db:migrate\n", "a.sh"),
+        ):
+            with self.subTest(source):
+                self.assertEqual(source, self.fix(source, name))
+
+    def test_leaves_a_license_identifier_alone(self):
+        source = "# Copyright 2024 Foo Inc. All rights reserved.\n# SPDX-License-Identifier: Apache-2.0\n# Use of this file is governed by the license.\n"
+        self.assertEqual(source, self.fix(source))
 
     def test_checks_a_comment_after_an_unusual_quote(self):
         after = "# This text is not part of\n# a string.\n"

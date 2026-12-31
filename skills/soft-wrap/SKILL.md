@@ -55,7 +55,7 @@ python3 <skill-dir>/scripts/soft_wrap.py --fix path/to/file another/path
 
 ## Clean up a whole project
 
-When asked to bring a whole project in line, do it in a pull request of its own, with nothing else in it. Run `--fix .` from the project's folder, run the project's tests, and then deal with every `SW003` and `SW004` by hand. A scan of a folder leaves out `.txt` files and test fixtures, because those are usually data. Name a `.txt` file to check it, and add `--no-default-excludes` to check fixtures.
+When asked to bring a whole project in line, do it in a pull request of its own, with nothing else in it. Run `--fix .` from the project's folder, run the project's tests, and then deal with every `SW003` and `SW004` by hand. A scan of a folder leaves out `.txt` files and test fixtures, because those are usually data. To check those too, name the `.txt` file or the fixtures folder itself.
 
 ## Leave something alone
 
