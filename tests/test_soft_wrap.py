@@ -980,6 +980,9 @@ class CommentEvidenceTest(unittest.TestCase):
     def test_joins_a_line_that_stops_inside_a_bracket(self):
         self.assert_joined("An account registered with an address of another kind (no", "Workspace domain): it was verified once.")
 
+    def test_joins_a_name_that_closes_the_bracket(self):
+        self.assert_joined("The next step should now exist and be pending (created on demand", "by Pipeline::Advancer)")
+
     def test_joins_a_line_that_stops_inside_a_phrase(self):
         self.assert_joined("Each exposed model lists its columns, and", "HIDDEN says why any column is left out.")
 
@@ -999,8 +1002,8 @@ class CommentEvidenceTest(unittest.TestCase):
 
     def test_joins_a_name_to_a_full_line_that_is_a_little_wider_than_usual(self):
         self.assert_joined(
-            "The second group has two people, one there from the tenth and one there for all of its days. They both fly in on Oct 10,",
-            "Jordan camps the first night at the north end of the park, and both of them stay at the inn after that one night there.",
+            "The second parser has two inputs, one that is read from the start and one that is read for all of its lines. In version 10,",
+            "Ruby reads the first of them at the start of the run, and then both of them stay open for as long as the run takes.",
         )
 
     def test_keeps_a_label_or_a_repeated_first_word_apart_from_a_nearly_full_line(self):
@@ -1008,8 +1011,39 @@ class CommentEvidenceTest(unittest.TestCase):
         second = "the branches they all came from, which it finds by their numbers"
         self.assertEqual(1, len(self.fix(first, second, "ActiveRecord gives to each one of them")))
         self.assertEqual(2, len(self.fix(first, second, "Note: allow_nil keeps this safe for now")))
-        rows = ["Tier 2 (:standard) holds the ones that are closed, with icons in it", "Tier 3 (:rest) holds the others"]
-        self.assertEqual(rows[1], self.fix(first, second + ":", *rows)[-1])
+        row = "Tier 0 (:rest) holds the others, with icons in it and a line of text"
+        self.assertEqual(row, self.fix(row, first, second)[0])
+
+    def test_never_joins_the_mark_that_closes_a_comment(self):
+        for source in (
+            "/**Builds each row for a page (see the other one\n*/\nfunction f() {}\n",
+            "/*This is used for the\n*/\n.a { color: red; }\n",
+            "/*This long text is used for all of the pages that have some color in\n*/\n",
+            "/*\n *Builds each row for a page, see the (old\n **/\nint a;\n",
+            "/* Builds each row for a page (see the\n*/ int a;\n",
+        ):
+            with self.subTest(source):
+                self.assertEqual(source, SOFT_WRAP.apply_safe_fixes(source, "comments", frozenset({"/*"}))[0])
+
+    def test_keeps_code_apart_from_an_unfinished_sentence_above_it(self):
+        above = "Uncomment this line when you want to use the"
+        for code in ('gem "redis"', "rm -rf /tmp/x", "FOO=bar", "DELETE FROM orders;", "SELECT * FROM users", "$ npm install", "/// script", "name: GetUser :one"):
+            with self.subTest(code):
+                self.assert_kept(above, code)
+
+    def test_judges_a_long_line_by_how_it_was_written(self):
+        self.assert_joined(
+            "Ordered reports whether one is less. It returns false either when it is",
+            "certain that the first is not less, or if there is not enough information",
+            "to tell.",
+            "Complexity is linear.",
+        )
+        self.assert_joined(
+            "Location returns the address in the header of the response with that name,",
+            "if present. Relative redirects are resolved relative to",
+            "[Response.Request]. [ErrNoLocation] is returned if no",
+            "Location header is present.",
+        )
 
     def test_an_arrow_inside_a_sentence_is_not_a_list_of_definitions(self):
         self.assert_joined("Closing is the job of the sheet itself: a menu or a filters sheet", "(shared/_sheet_handle, -> sheet#dismiss) just closes when it is let go.")
@@ -1033,7 +1067,7 @@ class CommentEvidenceTest(unittest.TestCase):
         )
 
     def test_joins_a_bracket_under_a_list_item(self):
-        self.assert_joined("- A pending invitation: whoever may add people to the group", "  (TripGroupPolicy#add_people?); accepting it is their say.")
+        self.assert_joined("- A pending request: whoever may add people to the team", "  (TeamPolicy#add?); accepting it is up to them.")
 
 
 if __name__ == "__main__":
