@@ -218,7 +218,7 @@ SAFE_CONTINUATION = re.compile(r"^[([{'\"`*_~]*[a-z]")
 STRICT_CONTINUATION = re.compile(r"^[([{'\"`*_~]*[A-Za-z0-9]")
 HYPHEN_SPLIT = re.compile(r"-$")
 TABULAR = re.compile(r"\S[ \t]{2,}\S")
-DEFINITION_ITEM = re.compile(r"^\S+\s+->\s")
+DEFINITION_ITEM = re.compile(r"^(?!\([^)\s]*,)\S+\s+->\s")
 GENERATED_BLOCK = re.compile(
     r"^(?:== Schema Information|Foreign Keys|Indexes|Table name:)"
 )
@@ -291,6 +291,18 @@ CODE_STATEMENT = re.compile(
     r"[@$]?[a-z_]\w*(?:\[[^]]*])?\s*(?:\|\||&&|[+*/-])?=[^=~>]|"
     r"%[wi](?:\(|\[))"
 )
+# A call by itself, such as "config.generators.apply!", which is often a setting that is commented out.
+CALL_ALONE = re.compile(r"^[@$]?[A-Za-z_]\w*(?:::[A-Z]\w*)*(?:(?:\.[a-z_]\w*)+[!?]|(?:\.[a-z_]\w*){2,})$")
+BRACKETED = re.compile(r"^\[[^\]]+\]$")  # a term that RDoc describes on the lines below it
+# These words start code, and ordinary sentences too.
+CODE_WORD = re.compile(r"^(?:begin|else|end|ensure|private|protected|public|rescue|extend|include|require)\b")
+# No sentence, label or line of a list ends with one of these.
+UNFINISHED_END = re.compile(r"\s(?:a|an|and|as|at|because|by|for|from|if|into|of|or|than|that|the|their|to|when|which|whose|with)$|(?:^|\s)[Ss]ee$")
+# A new sentence often starts like this, and the one above it may have no full stop.
+SENTENCE_START = re.compile(r"^[A-Z][a-z]*,? [a-z]")
+SENTENCE_INSIDE = re.compile(r"[.!?][)\"'`]*\s+[(\"'`]*[A-Z]")
+# Text that somebody wrapped is hardly ever wider than this.
+WIDEST_WRAP = 120
 COMMENT_LINE = re.compile(
     r"^(?P<indent>[ \t]*)(?P<marker>//+(?:!(?=\s|$))?|/\*+|\*+|#+(?:[':](?=\s|$))?|--+|;+|%+|!+|')(?P<gap>[ \t]*)(?P<text>.*)$"
 )
@@ -540,6 +552,26 @@ def comment_break(previous: str, current: str, wrapped: bool) -> bool | None:
     return True
 
 
+def is_code(text: str) -> bool:
+    return bool(CODE_STATEMENT.search(text)) and not (CODE_WORD.search(text) and reads_as_prose(text))
+
+
+def unfinished(text: str) -> bool:
+    """Whether a line of prose stops inside a phrase or a bracket, so that the next line has to carry it on."""
+    text = QUOTED.sub('""', without_code_spans(text))
+    return reads_as_prose(text) and (bool(UNFINISHED_END.search(text)) or text.rfind("(") > text.rfind(")"))
+
+
+def label_continues(previous: CommentLine, current: CommentLine) -> bool:
+    """Whether current is the second line of a label's description, indented under it."""
+    label = LABEL.match(previous.text)
+    if not label or not reads_as_prose(previous.text) or ends_sentence(without_code_spans(previous.text)):
+        return False
+    column = len(previous.gap.expandtabs(4)) + len(previous.text) - len(previous.text[label.end() :].lstrip())
+    indent = len(current.gap.expandtabs(4))
+    return indent == column or (indent > len(previous.gap.expandtabs(4)) + 1 and bool(SAFE_CONTINUATION.search(current.text)))
+
+
 def license_block(block: Sequence[CommentLine]) -> bool:
     if marker_family(block[0].marker) == "/*" and block[0].text.startswith("!"):
         return True
@@ -677,10 +709,25 @@ def find_comment_violations(
             texts = [without_code_spans(line.text) for line in paragraph]
             if any(ALIGNED_COLUMNS.search(text) or DEFINITION_ITEM.search(text) for text in texts):
                 continue
-            has_code = any(CODE_STATEMENT.search(text) for text in texts)
+            has_code = any(is_code(text) for text in texts)
             is_list = sum(bool(LABEL.search(line.text)) for line in paragraph) > 1
-            width = min(120, max(len(lines[line.index].body) for line in paragraph))
-            for previous, current in zip(paragraph, paragraph[1:]):
+            width = min(WIDEST_WRAP, max(len(lines[line.index].body) for line in paragraph))
+            pairs = list(zip(paragraph, paragraph[1:]))
+            # Nobody wraps this wide, so a line with several sentences is a paragraph, and the lines around it are too. With one sentence to a line, they are all one paragraph.
+            one_line_each = any(
+                len(lines[line.index].body) > WIDEST_WRAP
+                and ends_sentence(text)
+                and SENTENCE_INSIDE.search(text)
+                for line, text in zip(paragraph, texts)
+            )
+            has_wrap = any(
+                len(lines[previous.index].body) >= 60
+                and reads_as_prose(previous.text)
+                and not ends_sentence(without_code_spans(previous.text))
+                and SAFE_CONTINUATION.search(current.text)
+                for previous, current in pairs
+            )
+            for previous, current in pairs:
                 if not current.gap and marker_family(current.marker) == "#" and PREPROCESSOR.search(current.text):
                     continue  # C, inside a string of another language
                 if previous.text.endswith(";") and current.text.endswith(";"):
@@ -689,21 +736,50 @@ def find_comment_violations(
                     continue
                 if config_keys and SETTING.search(current.text) and not reads_as_prose(current.text):
                     continue
-                in_item = list_item_continues(previous, current)
+                finished = ends_sentence(without_code_spans(previous.text))
+                if URL_LINE.search(current.text) and not unfinished(previous.text):
+                    continue
+                if BRACKETED.search(current.text) or (finished and CALL_ALONE.search(current.text)):
+                    continue
+                if " · " in previous.text and " · " in current.text and not unfinished(previous.text):
+                    continue  # a list, where the line break separates two items
+                in_item = list_item_continues(previous, current) or label_continues(previous, current)
                 if not in_item and (previous.gap != current.gap or heads_a_line(previous.text)):
                     continue
                 length = len(lines[previous.index].body)
-                wrapped = length >= 60 and length + len(current.text.split()[0]) >= width
-                if ends_sentence(without_code_spans(previous.text)) and ARGUMENT.search(current.text):
+                first_word = current.text.split()[0]
+                wrapped = length >= 60 and length + len(first_word) >= width
+                new_entry = (
+                    first_word == previous.text.split()[0]
+                    or bool(SENTENCE_START.search(current.text))
+                    or (not current.text.startswith("(") and bool(LABEL.search(current.text)))
+                )
+                if length > WIDEST_WRAP + 20 and not finished and new_entry:
+                    wrapped = False  # --fix made this line long by joining it, so its length says nothing about the next one
+                if finished and ARGUMENT.search(current.text):
                     continue
-                if wrapped and reads_as_prose(previous.text) and not HYPHEN_SPLIT.search(previous.text):
+                if (
+                    finished
+                    and one_line_each
+                    and length > WIDEST_WRAP
+                    and not COLON_END.search(without_code_spans(previous.text))
+                    and not SAFE_CONTINUATION.search(current.text)
+                ):
+                    continue
+                near = has_wrap and not new_entry and length >= 60 and length + len(first_word) + 10 >= width
+                if not finished and not is_code(current.text) and (
+                    unfinished(previous.text)
+                    or ((in_item or near) and reads_as_prose(previous.text) and reads_as_prose(current.text))
+                ) and not HYPHEN_SPLIT.search(previous.text) and not COLON_END.search(without_code_spans(previous.text)):
+                    certainty: bool | None = True
+                elif wrapped and reads_as_prose(previous.text) and not HYPHEN_SPLIT.search(previous.text):
                     # The next word did not fit, so this is a wrap, unless the next line is code that the text introduces.
-                    certainty: bool | None = None
+                    certainty = None
                     if reads_as_prose(current.text) or (
                         not COLON_END.search(without_code_spans(previous.text))
                         and (
                             FULL_STOP_END.search(without_code_spans(current.text))
-                            or not (skip_comment_text(current.text, config_keys) or CODE_STATEMENT.search(current.text))
+                            or not (skip_comment_text(current.text, config_keys) or is_code(current.text))
                         )
                     ):
                         certainty = True

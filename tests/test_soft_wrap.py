@@ -936,5 +936,105 @@ class FileCollectionTest(unittest.TestCase):
 
             self.assertEqual((1, 0, None), (findings, fixed, error))
 
+
+class CommentEvidenceTest(unittest.TestCase):
+    """What shows that a line in a comment carries on the one above it, or stands alone."""
+
+    LONG = "The weekly updates come as one request for each of the lists below. They wait three days after a release, so that a bad one is found and pulled first."
+
+    def fix(self, *lines, suffix=".rb", marker="#"):
+        source = "".join(f"{marker} {line}".rstrip() + "\n" for line in lines)
+        families = SOFT_WRAP.comment_families_for(Path("a" + suffix))
+        fixed = SOFT_WRAP.apply_safe_fixes(source, "comments", families)[0]
+        self.assertEqual(fixed, SOFT_WRAP.apply_safe_fixes(fixed, "comments", families)[0])
+        return [line[len(marker) + 1 :] for line in fixed.splitlines()]
+
+    def assert_joined(self, *lines, **options):
+        self.assertEqual([" ".join(line.strip() for line in lines)], self.fix(*lines, **options))
+
+    def assert_kept(self, *lines, **options):
+        self.assertEqual(list(lines), self.fix(*lines, **options))
+
+    def test_keeps_a_setting_that_is_commented_out_apart_from_the_sentence_above_it(self):
+        self.assert_kept("Apply autocorrection to files made by `bin/rails generate`.", "config.generators.apply_rubocop_autocorrect_after_generate!")
+
+    def test_keeps_paragraphs_that_are_each_on_one_long_line_apart(self):
+        self.assert_kept(self.LONG, "Major versions are skipped on purpose.")
+
+    def test_joins_long_lines_that_hold_one_sentence_each(self):
+        sentence = "The weekly updates come as one request for each of the lists below, after a release has been out for three whole days or more."
+        self.assert_joined(sentence, "Major versions are skipped on purpose.")
+
+    def test_joins_a_long_line_that_stops_inside_a_sentence(self):
+        self.assert_joined(self.LONG + " One that is missing (Release#missing?)", "is asked for again on the next night.")
+
+    def test_keeps_a_web_address_apart_from_a_label(self):
+        self.assert_kept("Template for the body of the changelog", "https://example.com/docs/introduction")
+
+    def test_joins_a_web_address_that_finishes_the_sentence(self):
+        self.assert_joined("The list of all the permissions can be found at", "https://example.com/docs/permissions")
+
+    def test_keeps_the_rows_of_a_list_separated_by_dots_apart(self):
+        self.assert_kept("create(canvas, options) · clear() · marker({ lat, lng, html, popup, behind })", "line(points, style, popup) · fit(points, zoom) · view(point, zoom)")
+
+    def test_joins_a_line_that_stops_inside_a_bracket(self):
+        self.assert_joined("An account registered with an address of another kind (no", "Workspace domain): it was verified once.")
+
+    def test_joins_a_line_that_stops_inside_a_phrase(self):
+        self.assert_joined("Each exposed model lists its columns, and", "HIDDEN says why any column is left out.")
+
+    def test_joins_a_name_to_a_line_that_was_nearly_full(self):
+        self.assert_joined(
+            "The number of threads sets how much traffic one process can handle at a time,",
+            "and that improves with each one that is added, but due to CRuby's",
+            "Global VM Lock it has diminishing returns.",
+        )
+
+    def test_keeps_a_new_sentence_apart_from_a_nearly_full_line_with_no_full_stop(self):
+        self.assertEqual(2, len(self.fix(
+            "Sanitize a string so that it can safely appear in a comment of a database query,",
+            "whatever it holds, and return the string that is safe to put there",
+            "For compatibility, this also removes the outer marks.",
+        )))
+
+    def test_joins_a_name_to_a_full_line_that_is_a_little_wider_than_usual(self):
+        self.assert_joined(
+            "The second group has two people, one there from the tenth and one there for all of its days. They both fly in on Oct 10,",
+            "Jordan camps the first night at the north end of the park, and both of them stay at the inn after that one night there.",
+        )
+
+    def test_keeps_a_label_or_a_repeated_first_word_apart_from_a_nearly_full_line(self):
+        first = "Tier 1 holds every request that is still open, and joins each one of them with"
+        second = "the branches they all came from, which it finds by their numbers"
+        self.assertEqual(1, len(self.fix(first, second, "ActiveRecord gives to each one of them")))
+        self.assertEqual(2, len(self.fix(first, second, "Note: allow_nil keeps this safe for now")))
+        rows = ["Tier 2 (:standard) holds the ones that are closed, with icons in it", "Tier 3 (:rest) holds the others"]
+        self.assertEqual(rows[1], self.fix(first, second + ":", *rows)[-1])
+
+    def test_an_arrow_inside_a_sentence_is_not_a_list_of_definitions(self):
+        self.assert_joined("Closing is the job of the sheet itself: a menu or a filters sheet", "(shared/_sheet_handle, -> sheet#dismiss) just closes when it is let go.")
+
+    def test_a_sentence_that_goes_on_with_else_is_not_code(self):
+        self.assert_joined("The feature is the one that the job names for itself when it has one,", "else the one that the request named.")
+
+    def test_joins_a_description_that_is_indented_under_its_label(self):
+        self.assertEqual(
+            [
+                "Finds these problems on a page:",
+                "  offscreen: text or controls that stick out past the viewport, or past an ancestor that clips them.",
+                "  overlaps:  controls that are drawn on top of one another.",
+            ],
+            self.fix(
+                "Finds these problems on a page:",
+                "  offscreen: text or controls that stick out past the viewport, or past",
+                "             an ancestor that clips them.",
+                "  overlaps:  controls that are drawn on top of one another.",
+            ),
+        )
+
+    def test_joins_a_bracket_under_a_list_item(self):
+        self.assert_joined("- A pending invitation: whoever may add people to the group", "  (TripGroupPolicy#add_people?); accepting it is their say.")
+
+
 if __name__ == "__main__":
     unittest.main()
